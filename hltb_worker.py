@@ -1,1331 +1,240 @@
+import gzip
 import json
-import time
+import os
 import random
 import re
-import os
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime
-from urllib.parse import quote
-from playwright.sync_api import sync_playwright
 
 BASE_URL = "https://howlongtobeat.com"
-GAMES_LIST_FILE = "index.html"
-OUTPUT_DIR = "hltb_data"
-OUTPUT_FILE = f"{OUTPUT_DIR}/hltb_data.json"
+GAMES_LIST_FILE = os.environ.get("HLTB_INDEX_FILE", "index.html")
+OUTPUT_DIR = os.environ.get("HLTB_OUTPUT_DIR", "hltb_data")
+OUTPUT_FILE = os.path.join(OUTPUT_DIR, "hltb_data.json")
+PROGRESS_FILE = os.environ.get("HLTB_PROGRESS_FILE", "progress.json")
+CHUNK_INDEX = int(os.environ.get("CHUNK_INDEX", "0"))
+CHUNK_SIZE = int(os.environ.get("CHUNK_SIZE", "350"))
+DEBUG = os.environ.get("HLTB_DEBUG", "").lower() in ("1", "true", "yes")
+DELAY_MIN = float(os.environ.get("HLTB_DELAY_MIN", "1.0"))
+DELAY_MAX = float(os.environ.get("HLTB_DELAY_MAX", "2.0"))
+UA = os.environ.get(
+    "HLTB_UA",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 
-CHUNK_INDEX = int(os.environ.get('CHUNK_INDEX', '0'))
-CHUNK_SIZE = 350
+MAX_RETRIES = 4
+MAX_CONSECUTIVE_403 = 5
+PAGE_SIZE = 20
+MAX_QUERIES = 3
+YEAR_TIGHT = 1
+YEAR_LOOSE = 2
 
 
-def get_chunk_games(games_list):
-    """Возвращает чанк игр для обработки (0-350, 351-700, 701-1000)"""
-    total_games = len(games_list)
-    
-    start_index = CHUNK_INDEX * CHUNK_SIZE
-    end_index = min(start_index + CHUNK_SIZE, total_games)
-    
-    if start_index >= total_games:
-        log_message(f"⚠️ Чанк {CHUNK_INDEX} выходит за границы списка игр")
-        return [], 0, 0
-    
-    chunk_games = games_list[start_index:end_index]
-    log_message(f" Чанк {CHUNK_INDEX}: игры {start_index+1}-{end_index} из {total_games}")
-    
-    return chunk_games, start_index, end_index
+class BlockedError(Exception):
+    """Raised when the site persistently refuses requests (IP-level block)."""
 
-def setup_directories():
-    """Настройка директорий"""
-    print(f" Создаем директорию: {OUTPUT_DIR}")
+
+def log(msg):
     try:
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
-        print(f" Директория {OUTPUT_DIR} создана/существует")
-    except Exception as e:
-        print(f"❌ Ошибка создания директории: {e}")
-        raise
-    
-def log_message(message):
-    """Логирование только в консоль"""
-    try:
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        log_entry = f"[{timestamp}] {message}"
-        print(log_entry)
-    except Exception as e:
-        print(f"Ошибка логирования: {e}")
-        print(f"Сообщение: {message}")
-
-def count_hltb_data(hltb_data):
-    """Подсчитывает количество данных HLTB по категориям"""
-    categories = {"ms": 0, "mpe": 0, "comp": 0, "coop": 0, "vs": 0}
-    total_polled = {"ms": 0, "mpe": 0, "comp": 0, "coop": 0, "vs": 0}
-    na_count = 0
-    
-    for game in hltb_data:
-        if "hltb" in game:
-            if (isinstance(game["hltb"], dict) and 
-                game["hltb"].get("ms") == "N/A" and 
-                game["hltb"].get("mpe") == "N/A" and 
-                game["hltb"].get("comp") == "N/A"):
-                na_count += 1
-                continue
-            
-            for category in categories:
-                if category in game["hltb"] and game["hltb"][category] and game["hltb"][category] != "N/A":
-                    categories[category] += 1
-                    if isinstance(game["hltb"][category], dict) and "p" in game["hltb"][category]:
-                        total_polled[category] += game["hltb"][category]["p"]
-    
-    return categories, total_polled, na_count
-
-def extract_games_list(html_file):
-    """Извлекает список игр из HTML файла"""
-    try:
-        log_message(f" Читаем файл {html_file}...")
-        with open(html_file, 'r', encoding='utf-8') as f:
-            content = f.read()
-        
-        log_message(f" Файл прочитан, размер: {len(content)} символов")
-        
-        log_message(" Ищем 'const gamesList = ['...")
-        start = content.find('const gamesList = [')
-        if start == -1:
-            raise ValueError("Не найден const gamesList в HTML файле")
-        
-        log_message(f" Найден const gamesList на позиции {start}")
-        
-        log_message(" Ищем закрывающую скобку массива...")
-        bracket_count = 0
-        end = start
-        for i, char in enumerate(content[start:], start):
-            if char == '[':
-                bracket_count += 1
-            elif char == ']':
-                bracket_count -= 1
-                if bracket_count == 0:
-                    end = i + 1
-                    break
-        
-        if bracket_count != 0:
-            raise ValueError("Не найден конец массива gamesList")
-        
-        log_message(f" Найден конец массива на позиции {end}")
-        
-        log_message(" Извлекаем JSON...")
-        games_json = content[start:end]
-        games_json = games_json.replace('const gamesList = ', '')
-        
-        log_message(f" JSON извлечен, размер: {len(games_json)} символов")
-        log_message(" Парсим JSON...")
-        
-        games_list = json.loads(games_json)
-        log_message(f" Извлечено {len(games_list)} игр из HTML файла")
-        return games_list
-        
-    except Exception as e:
-        log_message(f"❌ Ошибка извлечения списка игр: {e}")
-        raise
-
-def parse_time_to_hours(time_str):
-    """Парсит время в формате 'Xh Ym' или 'X Hours' в часы и минуты"""
-    if not time_str or time_str == "N/A":
-        return 0, 0
-    
-    time_str = time_str.replace("Hours", "").strip()
-    
-    hours_match = re.search(r'(\d+(?:\.\d+)?)h', time_str)
-    minutes_match = re.search(r'(\d+)m', time_str)
-    
-    hours = float(hours_match.group(1)) if hours_match else 0
-    minutes = int(minutes_match.group(1)) if minutes_match else 0
-    
-    if hours == 0 and minutes == 0:
-        number_match = re.search(r'(\d+(?:\.\d+)?)', time_str)
-        if number_match:
-            hours = float(number_match.group(1))
-            if hours != int(hours):
-                minutes = int((hours - int(hours)) * 60)
-                hours = int(hours)
-    
-    if hours != int(hours):
-        minutes += int((hours - int(hours)) * 60)
-        hours = int(hours)
-    
-    return hours, minutes
-
-def round_time(time_str):
-    """Округляет время к ближайшему значению"""
-    if not time_str or time_str == "N/A":
-        return None
-    
-    if time_str.endswith('m') and 'h' not in time_str:
-        return time_str
-    
-    hours, minutes = parse_time_to_hours(time_str)
-    
-    hours = int(hours)
-    
-    if minutes <= 14:
-        return f"{hours}h"
-    elif minutes <= 44:
-        return f"{hours}.5h"
-    else:
-        return f"{hours + 1}h"
-
-def random_delay(min_seconds, max_seconds):
-    """Случайная задержка в указанном диапазоне"""
-    delay = random.uniform(min_seconds, max_seconds)
-    time.sleep(delay)
-
-def is_valid_gog_link(page, gog_url):
-    """Проверяет валидность GOG ссылки - не перенаправляет ли на главную страницу"""
-    try:
-        original_url = page.url
-        
-        page.goto(gog_url, timeout=10000, wait_until="domcontentloaded")
-        
-        time.sleep(2)
-        
-        try:
-            age_verification = page.locator('text=Age verification').first
-            if age_verification.count() > 0:
-                page.goto(original_url, timeout=10000, wait_until="domcontentloaded")
-                return True
-        except:
-            pass
-        
-        try:
-            page.wait_for_load_state("networkidle", timeout=10000)
-        except:
-            pass
-        
-        time.sleep(3)
-        
-        current_url = page.url
-        
-        try:
-            page_title = page.title()
-            if "Browse" in page_title or "Games" in page_title or "Catalog" in page_title:
-                page.goto(original_url, timeout=10000, wait_until="domcontentloaded")
-                return False
-            
-            game_title = page.locator('h1').first
-            if game_title.count() > 0:
-                title_text = game_title.text_content()
-                if "Browse" in title_text or "Games" in title_text or "All games" in title_text:
-                    page.goto(original_url, timeout=10000, wait_until="domcontentloaded")
-                    return False
-            
-            buy_buttons = page.locator('text=Buy now, text=Add to cart, text=Install, text=Play').first
-            if buy_buttons.count() == 0:
-                catalog_elements = page.locator('text=Browse games, text=All games, text=New releases').first
-                if catalog_elements.count() > 0:
-                    page.goto(original_url, timeout=10000, wait_until="domcontentloaded")
-                    return False
-        except:
-            pass
-        
-        page.goto(original_url, timeout=10000, wait_until="domcontentloaded")
-        
-        invalid_urls = [
-            "https://www.gog.com/",
-            "https://www.gog.com/en", 
-            "https://www.gog.com/en/",
-            "https://www.gog.com/en/games",
-            "https://www.gog.com/en/games/"
-        ]
-        
-        if current_url in invalid_urls:
-            return False
-        
-        if (current_url == "https://www.gog.com/" or 
-            current_url.endswith("/en") or 
-            current_url.endswith("/en/") or
-            current_url.endswith("/games") or
-            current_url.endswith("/games/")):
-            return False
-        
-        if "/game/" in current_url or "/en/game/" in current_url:
-            return True
-        
-        if current_url != gog_url and "gog.com" in current_url:
-            return True
-        
-        return False
-        
-    except Exception as e:
-        return False
-
-def progressive_delay_for_blocking():
-    """Прогрессивная задержка при обнаружении блокировки IP"""
-    delays = [30, 60, 120, 180, 300]
-    delay = random.choice(delays)
-    log_message(f"Задержка при блокировке: {delay} секунд")
-    time.sleep(delay)
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}",
+              flush=True)
+    except Exception:
+        print(msg, flush=True)
 
 
+def debug(msg):
+    if DEBUG:
+        log("  DEBUG " + msg)
 
-def extract_data_by_hltb_id(page, hltb_id):
-    """Извлекает данные игры напрямую по HLTB ID с повторными попытками при таймаутах"""
-    try:
-        log_message(f" -Извлекаем данные по ID {hltb_id}...")
-        
-        game_url = f"{BASE_URL}/game/{hltb_id}"
-        
-        max_attempts = 3
-        timeouts = [12000, 15000, 18000]
-        
-        for attempt in range(max_attempts):
+
+class Http:
+    def __init__(self):
+        self.token = None
+        self.consecutive_403 = 0
+
+    def _base_headers(self):
+        return {"User-Agent": UA, "Accept-Language": "en-US",
+                "Accept": "*/*"}
+
+    def _open(self, url, data=None, headers=None, method=None):
+        req = urllib.request.Request(url, data=data, headers=headers,
+                                     method=method)
+        with urllib.request.urlopen(req, timeout=30) as r:
+            body = r.read()
+            if r.headers.get("Content-Encoding") == "gzip":
+                body = gzip.decompress(body)
+            return r.status, body.decode("utf-8", "replace")
+
+    def _throttle(self):
+        time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
+
+    def get(self, url, referer=None):
+        """GET an HTML/JSON page. Returns body text. Retries with backoff."""
+        headers = self._base_headers()
+        headers["Referer"] = referer or (BASE_URL + "/")
+        last_err = None
+        for attempt in range(MAX_RETRIES):
+            self._throttle()
             try:
-                if attempt > 0:
-                    log_message(f" Повторная попытка {attempt + 1}/{max_attempts} извлечения данных по ID {hltb_id}...")
-                
-                random_delay(1, 3)
-                
-                page.goto(game_url, wait_until="domcontentloaded", timeout=timeouts[attempt])
-                
-                page.wait_for_selector('table', timeout=8000)
-                
-                page_content = page.content()
-                if "blocked" in page_content.lower() or "access denied" in page_content.lower():
-                    log_message("❌ ОБНАРУЖЕНА БЛОКИРОВКА IP при прямом доступе!")
-                    progressive_delay_for_blocking()
-                    if attempt < max_attempts - 1:
-                        log_message(f" Повторная попытка после блокировки (попытка {attempt + 2})...")
-                        continue
-                    else:
-                        log_message("❌ Блокировка IP - все попытки исчерпаны")
-                        return None
-                elif "cloudflare" in page_content.lower() and "checking your browser" in page_content.lower():
-                    log_message(" Cloudflare проверка при прямом доступе - ждем...")
-                    time.sleep(10)
-                    page_content = page.content()
-                    if "checking your browser" in page_content.lower():
-                        log_message("❌ Cloudflare блокирует прямой доступ")
-                        if attempt < max_attempts - 1:
-                            log_message(f" Повторная попытка после Cloudflare (попытка {attempt + 2})...")
-                            continue
-                        else:
-                            return None
-                
-                random_delay(3, 5)
-                
-                hltb_data = extract_hltb_data_from_page(page)
-                
-                if hltb_data:
-                    hltb_data["hltb_id"] = hltb_id
-                    if attempt > 0:
-                        log_message(f"✅ Данные извлечены по ID {hltb_id} с попытки {attempt + 1}")
-                    else:
-                        log_message(f"✅ Данные извлечены по ID {hltb_id}")
-                    return hltb_data
-                else:
-                    if attempt == max_attempts - 1:
-                        log_message(f"⚠️ Не удалось извлечь данные по ID {hltb_id} после всех попыток")
-                        return None
-                    else:
-                        log_message(f"⚠️ Не удалось извлечь данные по ID {hltb_id} (попытка {attempt + 1})")
-                        continue
-                
-            except Exception as e:
-                error_msg = str(e)
-                if "Timeout" in error_msg:
-                    log_message(f" Таймаут при извлечении данных по ID {hltb_id} (попытка {attempt + 1}): {e}")
-                    if attempt == max_attempts - 1:
-                        log_message(f"❌ Все {max_attempts} попыток исчерпаны для извлечения данных по ID {hltb_id} - таймауты")
-                        return None
-                else:
-                    log_message(f"❌ Ошибка извлечения данных по ID {hltb_id} (попытка {attempt + 1}): {e}")
-                    if attempt == max_attempts - 1:
-                        return None
-        
-        return None
-            
-    except Exception as e:
-        log_message(f"❌ Критическая ошибка извлечения данных по ID {hltb_id}: {e}")
-        return None
-
-def retry_game_with_blocking_handling(page, game_title, game_year, max_retries=5):
-    """Пытается получить данные игры с ретраями при блокировках"""
-    delays = [30, 60, 120, 180, 300]
-    
-    for retry in range(max_retries):
-        try:
-            log_message(f" -Попытка {retry + 1}/{max_retries} для '{game_title}'")
-            
-            hltb_data = search_game_on_hltb(page, game_title, game_year)
-            
-            if hltb_data:
-                log_message(f"✅ Успешно получены данные для '{game_title}'")
-                return hltb_data
-            else:
-                page_content = page.content().lower()
-                if "blocked" in page_content or "access denied" in page_content:
-                    log_message(f"🚫 Блокировка при попытке {retry + 1} для '{game_title}'")
-                    
-                    if retry < max_retries - 1:
-                        delay = delays[retry]
-                        log_message(f" Повторная попытка через {delay} секунд...")
-                        time.sleep(delay)
-                        continue
-                    else:
-                        log_message(f"❌ Все {max_retries} попыток исчерпаны для '{game_title}' - блокировка")
-                        return None
-                else:
-                    log_message(f"⚠️ Данные не найдены для '{game_title}' (попытка {retry + 1})")
+                status, body = self._open(url, headers=headers)
+                if status == 200:
+                    self.consecutive_403 = 0
+                    return body
+                last_err = f"HTTP {status}"
+                if status == 403:
+                    self.consecutive_403 += 1
+                    if self.consecutive_403 >= MAX_CONSECUTIVE_403:
+                        raise BlockedError(
+                            f"{self.consecutive_403} consecutive 403s — "
+                            f"treating as IP block")
+                    log(f"  403 on {url}; backing off 20s")
+                    time.sleep(20)
+                    continue
+                if status == 404:
                     return None
-                    
-        except Exception as e:
-            log_message(f"❌ Ошибка при попытке {retry + 1} для '{game_title}': {e}")
-            if retry < max_retries - 1:
-                delay = delays[retry]
-                log_message(f" Повторная попытка через {delay} секунд...")
-                time.sleep(delay)
-            else:
-                log_message(f"❌ Все {max_retries} попыток исчерпаны для '{game_title}' - ошибка")
-                return None
-    
-    return None
+                if status < 500:
+                    log(f"  HTTP {status} on {url}; giving up")
+                    return None
+            except BlockedError:
+                raise
+            except (urllib.error.URLError, OSError, TimeoutError) as e:
+                last_err = str(e)
+            wait = 5 * (2 ** attempt) + random.uniform(0, 3)
+            log(f"  retry {attempt + 1}/{MAX_RETRIES} for {url} "
+                f"({last_err}) in {wait:.0f}s")
+            time.sleep(wait)
+        log(f"  FAILED {url} after retries ({last_err})")
+        return None
 
-
-def search_game_on_hltb(page, game_title, game_year=None):
-    """Ищет игру на HLTB и возвращает данные с повторными попытками, учитывая год релиза"""
-    max_attempts = 3
-    delays = [0, (15, 18), (65, 70)]
-    
-    
-    alternative_titles = generate_alternative_titles(game_title)
-    
-    for attempt in range(max_attempts):
+    def init_token(self):
+        """GET /api/search/site/init -> search token (WAF requires Referer)."""
+        url = (BASE_URL + "/api/search/site/init?t="
+               + str(int(time.time() * 1000)))
+        body = self.get(url, referer=BASE_URL + "/")
+        if not body:
+            return None
         try:
-            if attempt > 0:
-                log_message(f" Попытка {attempt + 1}/{max_attempts} для '{game_title}'")
-                if isinstance(delays[attempt], tuple):
-                    min_delay, max_delay = delays[attempt]
-                    log_message(f" Пауза {min_delay}-{max_delay} секунд...")
-                    random_delay(min_delay, max_delay)
-                else:
-                    log_message(f" Пауза {delays[attempt]} секунд...")
-                    time.sleep(delays[attempt])
-            
-            all_results = []
-            
-            for alt_title in alternative_titles:
-                game_links = search_game_links_only(page, alt_title)
-                if game_links:
-                    score = calculate_title_similarity(
-                        clean_title_for_comparison(game_title),
-                        clean_title_for_comparison(alt_title)
-                    )
-                    
-                    all_results.append({
-                        'game_links': game_links,
-                        'score': score,
-                        'title': alt_title
-                    })
-                else:
-                    log_message(f" -Не найдено результатов для '{alt_title}'")
-            
-            if all_results:
-                best_result = find_best_result_with_year(page, all_results, game_title, game_year)
-                if best_result:
-                    pass
-                    return extract_data_from_selected_game(page, best_result['selected_link'])
-            
-        except Exception as e:
-            log_message(f" Ошибка попытки {attempt + 1} для '{game_title}': {e}")
-            if attempt == max_attempts - 1:
-                log_message(f" Все попытки исчерпаны для '{game_title}'")
-                return None
-    
-    return None
+            self.token = json.loads(body).get("token")
+        except (json.JSONDecodeError, AttributeError):
+            self.token = None
+        if self.token:
+            debug("search token acquired")
+        else:
+            log("  WARNING: could not acquire search token")
+        return self.token
 
-def search_game_links_only(page, game_title):
-    """Ищет только ссылки на игры без перехода на страницу"""
-    try:
-        safe_title = quote(game_title, safe="")
-        if "%25" in safe_title:
-            safe_title = safe_title.replace("%25", "%")
-        search_url = f"{BASE_URL}/?q={safe_title}"
-        
-        max_attempts = 3
-        timeouts = [10000, 12000, 15000]
-        
-        for attempt in range(max_attempts):
+    def search(self, terms, page=1):
+        """POST /api/search/site -> list of result items (or [] on failure)."""
+        if not self.token:
+            self.init_token()
+        if not self.token:
+            return []
+        payload = {
+            "searchType": "games",
+            "searchTerms": terms,
+            "searchPage": page,
+            "size": PAGE_SIZE,
+            "searchOptions": {
+                "games": {
+                    "userId": 0,
+                    "platform": {"mode": "include", "values": []},
+                    "sortCategory": "popular",
+                    "rangeCategory": "main",
+                    "rangeTime": {"min": None, "max": None},
+                    "gameplay": {
+                        "perspective": {"mode": "include", "values": []},
+                        "flow": {"mode": "include", "values": []},
+                        "genre": {"mode": "include", "values": []}},
+                    "year": {"mode": "include", "values": []},
+                    "modifier": ""},
+                "users": {"sortCategory": "postcount"},
+                "lists": {"sortCategory": "follows"},
+                "filter": "", "sort": 0, "randomizer": 0},
+            "useCache": True,
+        }
+        referer = BASE_URL + "/?q=" + urllib.parse.quote(" ".join(terms))
+        for attempt in range(2):
+            self._throttle()
+            headers = self._base_headers()
+            headers.update({"Content-Type": "application/json",
+                            "Origin": BASE_URL, "Referer": referer,
+                            "x-auth-token": self.token})
             try:
-                if attempt > 0:
-                    pass
-                
-                page.goto(search_url, wait_until="domcontentloaded", timeout=timeouts[attempt])
-                
-                page_content = page.content()
-                
-                if "captcha" in page_content.lower():
-                    log_message(f" Найдено слово 'captcha' на странице, проверяем контекст...")
-                    import re
-                    captcha_context = re.findall(r'.{0,50}captcha.{0,50}', page_content.lower())
-                    for context in captcha_context[:3]:
-                        log_message(f" Контекст: '{context.strip()}'")
-                    
-                    log_message(" ВРЕМЕННО: пропускаем проверку на капчу для диагностики")
-                
-                if "blocked" in page_content.lower() or "access denied" in page_content.lower():
-                    log_message("❌ ОБНАРУЖЕНА БЛОКИРОВКА IP при поиске!")
-                    progressive_delay_for_blocking()
-                    if attempt < max_attempts - 1:
-                        log_message(f" Повторная попытка после блокировки (попытка {attempt + 2})...")
-                        continue
-                    else:
-                        return None
-                elif "cloudflare" in page_content.lower() and "checking your browser" in page_content.lower():
-                    log_message(" Cloudflare проверка при поиске - ждем...")
-                    time.sleep(10)
-                    page_content = page.content()
-                    if "checking your browser" in page_content.lower():
-                        log_message("❌ Cloudflare блокирует поиск")
-                        if attempt < max_attempts - 1:
-                            log_message(f" Повторная попытка после Cloudflare (попытка {attempt + 2})...")
-                            continue
-                        else:
-                            return None
-                captcha_elements = page.locator('[class*="captcha"], [id*="captcha"], iframe[src*="captcha"], .g-recaptcha, .hcaptcha')
-                has_captcha_element = captcha_elements.count() > 0
-                
-                has_captcha_text = ("captcha" in page_content.lower() and ("solve" in page_content.lower() or "verify" in page_content.lower() or "challenge" in page_content.lower())) or ("robot" in page_content.lower() and "detected" in page_content.lower())
-                
-                
-                if has_captcha_element:
-                    log_message(f" Найдено {captcha_elements.count()} элементов капчи на странице (игнорируем)")
-                if has_captcha_text:
-                    log_message(" Найдены текстовые признаки капчи (игнорируем)")
-                elif "rate limit" in page_content.lower() or "too many requests" in page_content.lower():
-                    log_message("❌ ОБНАРУЖЕНО ОГРАНИЧЕНИЕ СКОРОСТИ при поиске!")
-                    if attempt < max_attempts - 1:
-                        log_message(f" Повторная попытка после ограничения скорости (попытка {attempt + 2})...")
-                        time.sleep(60)
-                        continue
-                    else:
-                        return None
-                
-                random_delay(1, 2)
-                
-                js_errors = page.evaluate("() => { return window.console && window.console.error ? 'Есть JS ошибки' : 'Нет JS ошибок'; }")
-                
-                if js_errors == "Есть JS ошибки":
-                    time.sleep(2)
-                    
-                    if attempt < max_attempts - 1:
-                        page.reload(wait_until="domcontentloaded", timeout=timeouts[attempt])
-                        time.sleep(1)
-                
-                max_wait_attempts = 2
-                found_count = 0
-                game_links = None
-                
-                for wait_attempt in range(max_wait_attempts):
-                    game_links = page.locator('a[href^="/game/"]')
-                    found_count = game_links.count()
-                    
-                    if found_count > 0:
-                        break
-                    
-                    if wait_attempt < max_wait_attempts - 1:
-                        pass
-                        if js_errors == "Есть JS ошибки":
-                            random_delay(2, 4)
-                        else:
-                            random_delay(1, 3)
-                
-                if found_count == 0:
-                    random_delay(2, 4)
-                    found_count = game_links.count()
-                
-                if found_count == 0:
-                    pass
-                    
-                    error_selectors = [
-                        '.error', '.no-results', '.not-found', 
-                        '[class*="error"]', '[class*="no-results"]'
-                    ]
-                    for error_selector in error_selectors:
-                        error_elements = page.locator(error_selector)
-                        if error_elements.count() > 0:
-                            error_text = error_elements.first.inner_text()
-                            log_message(f" Найдено сообщение об ошибке: {error_text}")
-                    
-                    alternative_selectors = [
-                        'a[href*="/game/"]',
-                        '.search-result a',
-                        '.game-link',
-                        'a[href^="/game"]',
-                        'a[href*="game"]',
-                        '.result a',
-                        '[data-testid*="game"] a',
-                        'a[href*="howlongtobeat.com/game/"]',
-                        '.game-title a',
-                        '.search-item a',
-                        'a[href*="/game"]'
-                    ]
-                    
-                    for selector in alternative_selectors:
-                        alt_links = page.locator(selector)
-                        alt_count = alt_links.count()
-                        if alt_count > 0:
-                            log_message(f" Найдено {alt_count} результатов с селектором '{selector}'")
-                            game_links = alt_links
-                            found_count = alt_count
-                            break
-                
-                if found_count > 10:
-                    random_delay(3, 5)
-                    found_count = game_links.count()
-                
-                if found_count == 0:
-                    if attempt == max_attempts - 1:
-                        return None
-                    else:
-                        pass
-                        continue
-                
-                links_data = []
-                for i in range(min(found_count, 10)):
-                    link = game_links.nth(i)
-                    link_text = link.inner_text().strip()
-                    link_href = link.get_attribute("href")
-                    
-                    if link_text and link_href:
-                        links_data.append({
-                            'text': link_text,
-                            'href': link_href,
-                            'element': link
-                        })
-                
-                if attempt > 0:
-                    log_message(f"✅ Поиск успешен с попытки {attempt + 1}")
-                
-                return links_data
-                
-            except Exception as e:
-                error_msg = str(e)
-                if "Timeout" in error_msg:
-                    log_message(f" Таймаут при поиске '{game_title}' (попытка {attempt + 1}): {e}")
-                    if attempt == max_attempts - 1:
-                        log_message(f"❌ Все {max_attempts} попыток исчерпаны для поиска '{game_title}' - таймауты")
-                        return None
-                else:
-                    log_message(f"❌ Ошибка поиска '{game_title}' (попытка {attempt + 1}): {e}")
-                    if attempt == max_attempts - 1:
-                        return None
-        
-        return None
-        
-    except Exception as e:
-        log_message(f"❌ Критическая ошибка поиска ссылок для '{game_title}': {e}")
-        return None
+                status, body = self._open(
+                    BASE_URL + "/api/search/site",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=headers, method="POST")
+                if status == 200:
+                    self.consecutive_403 = 0
+                    data = json.loads(body)
+                    return data.get("data", []) or []
+                if status in (401, 403):
+                    if status == 403:
+                        self.consecutive_403 += 1
+                        if self.consecutive_403 >= MAX_CONSECUTIVE_403:
+                            raise BlockedError("search API 403 storm")
+                    log(f"  search {status}; refreshing token")
+                    self.token = None
+                    self.init_token()
+                    if not self.token:
+                        return []
+                    continue
+                log(f"  search HTTP {status} for {terms}")
+                return []
+            except BlockedError:
+                raise
+            except (urllib.error.URLError, OSError, TimeoutError,
+                    json.JSONDecodeError) as e:
+                log(f"  search network error ({e}); retrying")
+                time.sleep(5 * (attempt + 1))
+        return []
+ROMAN = {"i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7,
+         "viii": 8, "ix": 9, "x": 10}
+STOPWORDS = {"the", "a", "an", "of", "in", "at", "on", "to", "and", "for",
+             "with"}
 
-def extract_data_from_selected_game(page, selected_link):
-    """Извлекает данные с выбранной страницы игры с повторными попытками при таймаутах"""
-    try:
-        full_url = f"{BASE_URL}{selected_link['href']}"
-        
-        max_attempts = 3
-        timeouts = [12000, 15000, 18000]
-        
-        for attempt in range(max_attempts):
-            try:
-                if attempt > 0:
-                    log_message(f" Повторная попытка {attempt + 1}/{max_attempts} извлечения данных с страницы игры...")
-                
-                random_delay(1, 3)
-                
-                page.goto(full_url, wait_until="domcontentloaded", timeout=timeouts[attempt])
-                
-                page.wait_for_selector('table', timeout=8000)
-                
-                page_content = page.content()
-                if "blocked" in page_content.lower() or "access denied" in page_content.lower():
-                    log_message("❌ ОБНАРУЖЕНА БЛОКИРОВКА IP на странице игры!")
-                    progressive_delay_for_blocking()
-                    if attempt < max_attempts - 1:
-                        log_message(f" Повторная попытка после блокировки (попытка {attempt + 2})...")
-                        continue
-                    else:
-                        log_message("❌ Блокировка IP - все попытки исчерпаны")
-                        return None
-                elif "cloudflare" in page_content.lower() and "checking your browser" in page_content.lower():
-                    log_message(" Cloudflare проверка на странице игры - ждем...")
-                    time.sleep(10)
-                    page_content = page.content()
-                    if "checking your browser" in page_content.lower():
-                        log_message("❌ Cloudflare блокирует страницу игры")
-                        if attempt < max_attempts - 1:
-                            log_message(f" Повторная попытка после Cloudflare (попытка {attempt + 2})...")
-                            continue
-                        else:
-                            return None
-                
-                random_delay(5, 8)
-                
-                hltb_data = extract_hltb_data_from_page(page)
-                
-                if attempt > 0 and hltb_data:
-                    log_message(f"✅ Успешно извлечены данные с попытки {attempt + 1}")
-                
-                return hltb_data
-                
-            except Exception as e:
-                error_msg = str(e)
-                if "Timeout" in error_msg:
-                    log_message(f" Таймаут при извлечении данных с страницы игры (попытка {attempt + 1}): {e}")
-                    if attempt == max_attempts - 1:
-                        log_message(f"❌ Все {max_attempts} попыток исчерпаны для извлечения данных с страницы игры - таймауты")
-                        return None
-                else:
-                    log_message(f"❌ Ошибка извлечения данных с страницы игры (попытка {attempt + 1}): {e}")
-                    if attempt == max_attempts - 1:
-                        return None
-        
-        return None
-        
-    except Exception as e:
-        log_message(f"❌ Критическая ошибка извлечения данных с страницы игры: {e}")
-        return None
 
-def find_best_result_with_year(page, all_results, original_title, original_year):
-    """Выбирает лучший результат из всех найденных с учетом года релиза"""
-    try:
-        if not all_results:
-            return None
-        
-        if original_year is None:
-            best_result = max(all_results, key=lambda x: x['score'])
-            best_link = find_best_link_in_result(best_result['game_links'], original_title)
-            return {
-                'title': best_result['title'],
-                'score': best_result['score'],
-                'selected_link': best_link
-            }
-        
-        all_candidates = []
-        for result in all_results:
-            for link in result['game_links']:
-                link_similarity = calculate_title_similarity(
-                    clean_title_for_comparison(result['title']),
-                    clean_title_for_comparison(link['text'])
-                )
-                
-                all_candidates.append({
-                    'title': result['title'],
-                    'score': link_similarity,
-                    'link': link,
-                    'year': None
-                })
-        
-        all_candidates.sort(key=lambda x: -x['score'])
-        
-        if all_candidates and all_candidates[0]['score'] >= 0.99:
-            same_score_count = sum(1 for c in all_candidates if c['score'] >= 0.99)
-            if same_score_count > 1:
-                top_candidates = all_candidates[:min(5, same_score_count)]
-                log_message(f" -Найдено {same_score_count} точных совпадений, извлекаем год для топ-{len(top_candidates)} кандидатов")
-            else:
-                top_candidates = all_candidates[:5]
-                pass
+def strip_diacritics(s):
+    """Pokémon -> Pokemon (NFKD, drop combining marks)."""
+    return "".join(c for c in unicodedata.normalize("NFKD", s)
+                   if not unicodedata.combining(c))
+
+
+def normalize_title(s):
+    if not s:
+        return ""
+    s = strip_diacritics(str(s)).lower()
+    s = s.replace("&", " and ")
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def roman_convert(s):
+    """Convert standalone roman-numeral tokens to arabic.
+
+    Guard rules avoid eating the English word 'I': convert a token only if
+    it is multi-char, or the last token, or the title contains a digit.
+    Input must be an already-normalized string.
+    """
+    toks = s.split(" ")
+    if not toks:
+        return s
+    has_digit = any(t.isdigit() for t in toks)
+    out = []
+    for idx, t in enumerate(toks):
+        if (t in ROMAN and (len(t) >= 2 or idx == len(toks) - 1
+                            or has_digit)):
+            out.append(str(ROMAN[t]))
         else:
-            top_candidates = all_candidates[:5]
-        
-        for i, candidate in enumerate(top_candidates):
-            game_year = extract_year_from_game_page(page, candidate['link'])
-            candidate['year'] = game_year
-            log_message(f" Кандидат: '{candidate['link']['text']}' (схожесть: {candidate['score']:.3f}, год: {game_year})")
-            
-            if i < len(top_candidates) - 1:
-                time.sleep(random.uniform(2, 3))
-        
-        if original_year is not None:
-            top_candidates.sort(key=lambda x: abs(x.get('year', 9999) - original_year) if x.get('year') is not None else 9999)
-        
-        candidates_with_years = top_candidates + all_candidates[len(top_candidates):]
-        
-        candidates_with_years.sort(key=lambda x: (
-            -x['score'],
-            abs(x['year'] - original_year) if x['year'] is not None else 999
-        ))
-        
-        
-        for candidate in candidates_with_years:
-            if candidate['score'] >= 0.8 and candidate['year'] == original_year:
-                log_message(f" -ПРИОРИТЕТ 1: {candidate['link']['text']} (схожесть: {candidate['score']:.3f}, год: {candidate['year']})")
-                return {
-                    'title': candidate['title'],
-                    'score': candidate['score'],
-                    'selected_link': candidate['link']
-                }
-        
-        early_year_candidates = [c for c in candidates_with_years if c['score'] >= 0.8 and c['year'] is not None and c['year'] < original_year]
-        if early_year_candidates:
-            early_year_candidates.sort(key=lambda x: x['year'])
-            best_early = early_year_candidates[0]
-            log_message(f" -ПРИОРИТЕТ 2: {best_early['link']['text']} (схожесть: {best_early['score']:.3f}, год: {best_early['year']})")
-            return {
-                'title': best_early['title'],
-                'score': best_early['score'],
-                'selected_link': best_early['link']
-            }
-        
-        best_score_without_year = max([c['score'] for c in candidates_with_years if c['year'] is None], default=0)
-        for candidate in candidates_with_years:
-            if candidate['score'] >= 0.8 and candidate['year'] is not None and candidate['score'] >= best_score_without_year:
-                log_message(f" -ПРИОРИТЕТ 3: {candidate['link']['text']} (схожесть: {candidate['score']:.3f}, год: {candidate['year']})")
-                return {
-                    'title': candidate['title'],
-                    'score': candidate['score'],
-                    'selected_link': candidate['link']
-                }
-        
-        for candidate in candidates_with_years:
-            if candidate['score'] >= 0.6 and candidate['year'] == original_year:
-                log_message(f" -ПРИОРИТЕТ 4: {candidate['link']['text']} (схожесть: {candidate['score']:.3f}, год: {candidate['year']})")
-                return {
-                    'title': candidate['title'],
-                    'score': candidate['score'],
-                    'selected_link': candidate['link']
-                }
-        
-        best_candidate = candidates_with_years[0] if candidates_with_years else None
-        if best_candidate:
-            log_message(f" -Лучший по схожести: {best_candidate['link']['text']} (схожесть: {best_candidate['score']:.3f}, год: {best_candidate['year']})")
-            return {
-                'title': best_candidate['title'],
-                'score': best_candidate['score'],
-                'selected_link': best_candidate['link']
-            }
-        
-        return None
-        
-    except Exception as e:
-        log_message(f"❌ Ошибка выбора лучшего результата: {e}")
-        return None
+            out.append(t)
+    return " ".join(out)
 
-def find_best_link_in_result(game_links, original_title):
-    """Находит лучшую ссылку в результате поиска"""
-    if not game_links:
-        return None
-    
-    best_link = None
-    best_score = 0
-    
-    for link in game_links:
-        score = calculate_title_similarity(
-            clean_title_for_comparison(original_title),
-            clean_title_for_comparison(link['text'])
-        )
-        
-        if score > best_score:
-            best_score = score
-            best_link = link
-    
-    return best_link
-
-def extract_year_from_game_page(page, link):
-    """Извлекает год релиза со страницы игры с повторными попытками при таймаутах"""
-    try:
-        if not hasattr(extract_year_from_game_page, 'url_cache'):
-            extract_year_from_game_page.url_cache = {}
-        
-        if not hasattr(extract_year_from_game_page, 'quick_cache'):
-            extract_year_from_game_page.quick_cache = {}
-        
-        full_url = f"{BASE_URL}{link['href']}"
-        
-        if full_url in extract_year_from_game_page.quick_cache:
-            return extract_year_from_game_page.quick_cache[full_url]
-        
-        if full_url in extract_year_from_game_page.url_cache:
-            cached_year = extract_year_from_game_page.url_cache[full_url]
-            extract_year_from_game_page.quick_cache[full_url] = cached_year
-            return cached_year
-        
-        max_attempts = 3
-        timeouts = [10000, 12000, 15000]
-        
-        for attempt in range(max_attempts):
-            try:
-                if attempt > 0:
-                    log_message(f" Повторная попытка {attempt + 1}/{max_attempts} извлечения года для '{link['text']}'...")
-                
-                random_delay(1, 3)
-                
-                page.goto(full_url, wait_until="domcontentloaded", timeout=timeouts[attempt])
-                
-                page.wait_for_selector('table', timeout=8000)
-                
-                year = extract_release_year_from_page(page)
-                
-                extract_year_from_game_page.url_cache[full_url] = year
-                extract_year_from_game_page.quick_cache[full_url] = year
-                
-                if attempt > 0:
-                    log_message(f"✅ Успешно извлечен год для '{link['text']}' с попытки {attempt + 1}")
-                
-                return year
-                
-            except Exception as e:
-                error_msg = str(e)
-                if "Timeout" in error_msg:
-                    log_message(f" Таймаут при извлечении года для '{link['text']}' (попытка {attempt + 1}): {e}")
-                    if attempt == max_attempts - 1:
-                        log_message(f"❌ Все {max_attempts} попыток исчерпаны для извлечения года '{link['text']}' - таймауты")
-                        return None
-                else:
-                    log_message(f"❌ Ошибка извлечения года для '{link['text']}' (попытка {attempt + 1}): {e}")
-                    if attempt == max_attempts - 1:
-                        return None
-        
-        return None
-        
-    except Exception as e:
-        log_message(f"❌ Критическая ошибка извлечения года для {link['text']}: {e}")
-        return None
-
-def search_game_single_attempt(page, game_title):
-    """Одна попытка поиска игры на HLTB"""
-    try:
-        log_message(f" -Ищем: '{game_title}'")
-        
-        safe_title = quote(game_title, safe="")
-        if "%25" in safe_title:
-            safe_title = safe_title.replace("%25", "%")
-        search_url = f"{BASE_URL}/?q={safe_title}"
-        
-        page.goto(search_url, timeout=10000)
-        page.wait_for_load_state("domcontentloaded", timeout=10000)
-        
-        page_content = page.content()
-        if "blocked" in page_content.lower() or "access denied" in page_content.lower():
-            log_message("❌ ОБНАРУЖЕНА БЛОКИРОВКА IP при поиске!")
-            progressive_delay_for_blocking()
-            return None
-        elif "cloudflare" in page_content.lower() and "checking your browser" in page_content.lower():
-            log_message(" Cloudflare проверка при поиске - ждем...")
-            time.sleep(10)
-            page_content = page.content()
-            if "checking your browser" in page_content.lower():
-                log_message("❌ Cloudflare блокирует поиск")
-                return None
-        
-        random_delay(5, 8)
-        
-        game_links = page.locator('a[href^="/game/"]')
-        found_count = game_links.count()
-        
-        if found_count == 0:
-            random_delay(2, 4)
-            found_count = game_links.count()
-        
-        if found_count > 10:
-            random_delay(5, 8)
-            found_count = game_links.count()
-        
-        if found_count == 0:
-            return None
-        
-        best_match, best_title, similarity = find_best_match(page, game_links, game_title)
-        if not best_match:
-            return None
-        
-        best_url = best_match.get_attribute("href")
-        
-        log_message(f" Выбрано: '{best_title}' (схожесть: {similarity:.2f})")
-        
-        if similarity < 0.6:
-            log_message(f"  Низкая схожесть ({similarity:.2f}), пробуем альтернативное название")
-            return None
-        
-        full_url = f"{BASE_URL}{best_url}"
-        
-        page.goto(full_url, timeout=15000)
-        page.wait_for_load_state("domcontentloaded", timeout=15000)
-        
-        page_content = page.content()
-        if "blocked" in page_content.lower() or "access denied" in page_content.lower():
-            log_message("❌ ОБНАРУЖЕНА БЛОКИРОВКА IP на странице игры!")
-            progressive_delay_for_blocking()
-            return None
-        elif "cloudflare" in page_content.lower() and "checking your browser" in page_content.lower():
-            log_message(" Cloudflare проверка на странице игры - ждем...")
-            time.sleep(10)
-            page_content = page.content()
-            if "checking your browser" in page_content.lower():
-                log_message("❌ Cloudflare блокирует страницу игры")
-                return None
-        
-        random_delay(5, 8)
-        
-        hltb_data = extract_hltb_data_from_page(page)
-        return hltb_data
-        
-    except Exception as e:
-        log_message(f"❌ Ошибка поиска игры '{game_title}': {e}")
-        return None
-
-def find_best_match(page, game_links, original_title):
-    """Находит наиболее подходящий результат из списка найденных игр"""
-    try:
-        best_match = None
-        best_score = 0
-        best_title = ""
-        
-        original_clean = clean_title_for_comparison(original_title)
-        
-        for i in range(min(game_links.count(), 10)):
-            link = game_links.nth(i)
-            link_text = link.inner_text().strip()
-            
-            if link_text:
-                found_clean = clean_title_for_comparison(link_text)
-                
-                score = calculate_title_similarity(original_clean, found_clean)
-                
-                if score > best_score:
-                    best_score = score
-                    best_match = link
-                    best_title = link_text
-                
-                if score >= 0.9:
-                    break
-        
-        if best_score >= 0.3:
-            return best_match, best_title, best_score
-        else:
-            return None, "", 0
-        
-    except Exception as e:
-        log_message(f"❌ Ошибка выбора лучшего совпадения: {e}")
-        return game_links.first if game_links.count() > 0 else None, "", 0
-
-def clean_title_for_comparison(title):
-    """Очищает название игры для сравнения"""
-    import re
-    cleaned = re.sub(r'[^\w\s]', '', title.lower())
-    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
-    return cleaned
-
-def extract_primary_title(game_title):
-    """Извлекает основное название игры из названия с альтернативными вариантами"""
-    if not game_title:
-        return game_title
-    
-    if "/" in game_title:
-        parts = [part.strip() for part in game_title.split("/")]
-        
-        if all(" " not in part for part in parts):
-            primary = f"{parts[0]} and {parts[1]}"
-            return primary
-        else:
-            primary = parts[0]
-            return primary
-    
-    return game_title
-
-def extract_alternative_title(game_title):
-    """Извлекает альтернативное название для поиска"""
-    if not game_title or "/" not in game_title:
-        return None
-    
-    parts = [part.strip() for part in game_title.split("/")]
-    
-    if len(parts) >= 2 and all(" " not in part for part in parts):
-        alternative = parts[1]
-        return alternative
-    
-    return None
-
-def convert_arabic_to_roman(num_str):
-    """Конвертирует арабские цифры в римские"""
-    try:
-        num = int(num_str)
-        if num == 1:
-            return "I"
-        elif num == 2:
-            return "II"
-        elif num == 3:
-            return "III"
-        elif num == 4:
-            return "IV"
-        elif num == 5:
-            return "V"
-        elif num == 6:
-            return "VI"
-        elif num == 7:
-            return "VII"
-        elif num == 8:
-            return "VIII"
-        elif num == 9:
-            return "IX"
-        elif num == 10:
-            return "X"
-        else:
-            return num_str
-    except:
-        return num_str
-
-def generate_alternative_titles(game_title):
-    """Генерирует альтернативные варианты названия для поиска"""
-    alternatives = []
-    
-    if " / " in game_title:
-        parts = [part.strip() for part in game_title.split(" / ")]
-        
-        for part in parts:
-            if part and part not in alternatives:
-                alternatives.append(part)
-        
-        for part in parts:
-            roman_variants = generate_roman_variants(part)
-            for variant in roman_variants:
-                if variant not in alternatives:
-                    alternatives.append(variant)
-        
-        for part in parts:
-            ampersand_variants = generate_ampersand_variants(part)
-            for variant in ampersand_variants:
-                if variant not in alternatives:
-                    alternatives.append(variant)
-        
-        for part in parts:
-            no_parens = remove_parentheses(part)
-            if no_parens and no_parens not in alternatives:
-                alternatives.append(no_parens)
-        
-        for part in parts:
-            if ":" in part:
-                simplified = part.split(":")[0].strip()
-                if simplified and simplified not in alternatives:
-                    alternatives.append(simplified)
-        
-        for part in parts:
-            if "(" in part and ")" in part:
-                no_subtitle = part.split("(")[0].strip()
-                if no_subtitle and no_subtitle not in alternatives:
-                    alternatives.append(no_subtitle)
-                
-    elif "/" in game_title and " / " not in game_title:
-        parts = [part.strip() for part in game_title.split("/")]
-        
-        alternatives.append(game_title)
-        
-        base = determine_base_part_new(parts)
-        
-        if base:
-            
-            if len(parts) > 2:
-                non_base_parts = []
-                for p in parts:
-                    if p != base:
-                        clean_part = p.replace(base, "").strip()
-                        if clean_part:
-                            non_base_parts.append(clean_part)
-                
-                if len(non_base_parts) > 2:
-                    all_parts_title = f"{base} {' and '.join(non_base_parts)}"
-                    if all_parts_title not in alternatives:
-                        alternatives.append(all_parts_title)
-            
-            for i in range(len(parts)):
-                for j in range(i + 1, len(parts)):
-                    if parts[i] != base and parts[j] != base:
-                        part1 = parts[i].replace(base, "").strip()
-                        part2 = parts[j].replace(base, "").strip()
-                        if part1 and part2:
-                            pair_title = f"{base} {part1} and {part2}"
-                            if pair_title not in alternatives:
-                                alternatives.append(pair_title)
-            
-            for part in parts:
-                if part and part != base:
-                    if part.startswith(base):
-                        if part not in alternatives:
-                            alternatives.append(part)
-                    else:
-                        if not part.startswith(base + " "):
-                            full_title = f"{base} {part}"
-                            if full_title not in alternatives:
-                                alternatives.append(full_title)
-        else:
-            for part in parts:
-                if part and part not in alternatives:
-                    alternatives.append(part)
-    else:
-        
-        alternatives.append(game_title)
-        
-        roman_variants = generate_roman_variants(game_title)
-        alternatives.extend(roman_variants)
-        
-        ampersand_variants = generate_ampersand_variants(game_title)
-        alternatives.extend(ampersand_variants)
-        
-        no_parens = remove_parentheses(game_title)
-        if no_parens and no_parens not in alternatives:
-            alternatives.append(no_parens)
-        
-        if ":" in game_title:
-            simplified = game_title.split(":")[0].strip()
-            if simplified and simplified not in alternatives:
-                alternatives.append(simplified)
-        
-        if "(" in game_title and ")" in game_title:
-            no_subtitle = game_title.split("(")[0].strip()
-            if no_subtitle and no_subtitle not in alternatives:
-                alternatives.append(no_subtitle)
-        
-        abbreviation_variants = generate_abbreviation_variants(game_title)
-        for variant in abbreviation_variants:
-            if variant and variant not in alternatives:
-                alternatives.append(variant)
-    
-    unique_alternatives = []
-    for alt in alternatives:
-        if alt and alt not in unique_alternatives:
-            unique_alternatives.append(alt)
-    
-    return unique_alternatives
-
-def generate_abbreviation_variants(title):
-    """Генерирует варианты для аббревиатур типа F.E.A.R. First Encounter Assault Recon"""
-    variants = []
-    import re
-    
-    abbreviation_pattern = r'^([A-Z](?:\.[A-Z]\.?)*)\s+(.+)$'
-    match = re.match(abbreviation_pattern, title)
-    
-    if match:
-        abbreviation = match.group(1)
-        expansion = match.group(2)
-        
-        variants.append(abbreviation)
-        
-        no_dots = abbreviation.replace('.', '')
-        if no_dots != abbreviation:
-            variants.append(no_dots)
-        
-        with_spaces = abbreviation.replace('.', ' ')
-        if with_spaces != abbreviation:
-            variants.append(with_spaces)
-        
-        first_word = expansion.split()[0] if expansion.split() else ""
-        if first_word and first_word != abbreviation:
-            variants.append(first_word)
-    
-    dash_pattern = r'^([A-Z](?:\.[A-Z]\.?)*)\s*-\s*(.+)$'
-    match = re.match(dash_pattern, title)
-    
-    if match:
-        abbreviation = match.group(1)
-        expansion = match.group(2)
-        
-        variants.append(abbreviation)
-        
-        no_dots = abbreviation.replace('.', '')
-        if no_dots != abbreviation:
-            variants.append(no_dots)
-    
-    return variants
-
-def generate_roman_variants(title):
-    """Генерирует варианты с римскими/арабскими цифрами"""
-    variants = []
-    import re
-    
-    arabic_pattern = r'(\b\d+\b)'
-    matches = re.findall(arabic_pattern, title)
-    
-    for match in matches:
-        roman = convert_arabic_to_roman(match)
-        if roman != match:
-            alt_title = re.sub(r'\b' + match + r'\b', roman, title)
-            if alt_title not in variants:
-                variants.append(alt_title)
-    
-    roman_pattern = r'\b([IVX]+)\b'
-    roman_matches = re.findall(roman_pattern, title)
-    
-    for match in roman_matches:
-        arabic = convert_roman_to_arabic(match)
-        if arabic != match:
-            alt_title = re.sub(r'\b' + match + r'\b', arabic, title)
-            if alt_title not in variants:
-                variants.append(alt_title)
-    
-    return variants
-
-def generate_ampersand_variants(title):
-    """Генерирует варианты с амперсандом"""
-    variants = []
-    
-    if "&" in title:
-        and_variant = title.replace("&", "and")
-        if and_variant not in variants:
-            variants.append(and_variant)
-    
-    import re
-    if "(&" in title:
-        no_parens_amp = re.sub(r'\(\s*&\s*([^)]+)\)', r'& \1', title)
-        if no_parens_amp and no_parens_amp != title and no_parens_amp not in variants:
-            variants.append(no_parens_amp)
-    
-    if "&" in title:
-        no_ampersand = re.sub(r'\s*\(?&\s*[^)]+\)?', '', title).strip()
-        if no_ampersand and no_ampersand != title and no_ampersand not in variants:
-            variants.append(no_ampersand)
-        
-        no_amp_only = re.sub(r'\s*&\s*', ' ', title).strip()
-        if no_amp_only and no_amp_only != title and no_amp_only not in variants:
-            variants.append(no_amp_only)
-    
-    simplified = simplify_title(title)
-    if simplified and simplified != title and simplified not in variants:
-        variants.append(simplified)
-    
-    return variants
-
-def remove_parentheses(title):
-    """Убирает содержимое в скобках"""
-    import re
-    no_parens = re.sub(r'\([^)]*\)', '', title).strip()
-    no_parens = re.sub(r'\s+', ' ', no_parens).strip()
-    return no_parens if no_parens != title else None
-
-def determine_base_part_new(parts):
-    """Определяет базовую часть для названий со слешем без пробелов"""
-    if not parts or len(parts) < 2:
-        return None
-    
-    first_part = parts[0]
-    if " " not in first_part:
-        return None
-    
-    words = first_part.split()
-    if len(words) < 2:
-        return None
-    
-    return words[0]
-
-def simplify_title(title):
-    """Упрощает название, убирая лишние слова"""
-    import re
-    simplified = re.sub(r'\b(the|of|and)\b', '', title, flags=re.IGNORECASE)
-    simplified = re.sub(r'\s+', ' ', simplified).strip()
-    return simplified if simplified != title else None
-
-def convert_roman_to_arabic(roman):
-    """Конвертирует римские цифры в арабские"""
-    roman_to_arabic = {
-        'I': '1', 'II': '2', 'III': '3', 'IV': '4', 'V': '5',
-        'VI': '6', 'VII': '7', 'VIII': '8', 'IX': '9', 'X': '10'
-    }
-    return roman_to_arabic.get(roman, roman)
 
 def jaro_distance(s1, s2):
-    """Вычисляет Jaro-схожесть (базовая метрика для Jaro-Winkler)."""
     if s1 == s2:
         return 1.0
     len1, len2 = len(s1), len(s2)
@@ -1356,905 +265,858 @@ def jaro_distance(s1, s2):
     t //= 2
     return (match / len1 + match / len2 + (match - t) / match) / 3.0
 
-def jaro_winkler_similarity(s1, s2):
-    """Jaro-Winkler: Jaro + бонус за префикс (до 4 символов)."""
+
+def jaro_winkler(s1, s2):
     jaro = jaro_distance(s1, s2)
     if jaro > 0.7:
         prefix = 0
-        min_len = min(len(s1), len(s2))
-        for i in range(min_len):
+        for i in range(min(len(s1), len(s2))):
             if s1[i] == s2[i]:
                 prefix += 1
             else:
                 break
-        prefix = min(4, prefix)
-        jaro += 0.1 * prefix * (1 - jaro)
+        jaro += 0.1 * min(4, prefix) * (1 - jaro)
     return jaro
 
-def calculate_title_similarity(title1, title2, year1=None, year2=None):
-    """Вычисляет схожесть между двумя названиями игр используя Jaro-Winkler с учетом года"""
-    try:
-        normalized1 = normalize_title_for_comparison(title1)
-        normalized2 = normalize_title_for_comparison(title2)
-        
-        similarity = jaro_winkler_similarity(normalized1.lower(), normalized2.lower())
-        
-        if normalized1.lower() == normalized2.lower():
-            similarity = 1.0
-        
-        len1, len2 = len(normalized1), len(normalized2)
-        if len1 > 0 and len2 > 0:
-            length_ratio = min(len1, len2) / max(len1, len2)
-            if length_ratio < 0.7:
-                similarity *= length_ratio
-        
-        if year1 is not None and year2 is not None:
-            year_diff = abs(year1 - year2)
-            if year_diff == 0:
-                year_penalty = 0
-            elif year_diff <= 1:
-                year_penalty = 0.01
-            elif year_diff <= 2:
-                year_penalty = 0.05
-            elif year_diff <= 5:
-                year_penalty = 0.1
-            else:
-                year_penalty = 0.2
-            
-            similarity -= year_penalty
-        
-        return max(0.0, similarity)
-        
-    except Exception as e:
-        log_message(f"❌ Ошибка вычисления схожести: {e}")
+
+def build_queries(title):
+    """Ordered list of search-term lists for a site title.
+
+    Handles " / " multi-title entries, parenthesized subtitles, punctuation.
+    Deduplicated by word-set; capped at MAX_QUERIES.
+    """
+    def words(s):
+        toks = re.findall(r"[^\W_]+", s, re.UNICODE)
+        seen, out = set(), []
+        for t in toks:
+            tl = t.lower()
+            if tl not in seen:
+                seen.add(tl)
+                out.append(tl)
+        return out[:12]
+
+    candidates = [title]
+    no_paren = re.sub(r"\([^)]*\)", " ", title)
+    if no_paren.strip() != title.strip():
+        candidates.append(no_paren)
+    for part in title.split("/"):
+        p = part.strip()
+        if p:
+            candidates.append(p)
+
+    queries, seen_sets = [], set()
+    for c in candidates:
+        w = words(c)
+        if not w:
+            continue
+        key = tuple(x.lower() for x in w)
+        if key in seen_sets:
+            continue
+        seen_sets.add(key)
+        queries.append(w)
+        if len(queries) >= MAX_QUERIES:
+            break
+    return queries
+
+
+def year_from_date(s):
+    """Parse a release year from search results (plain int year, e.g. 2012,
+    or '1994') or from game-page dates ('1984-00-00', '2012-04-24').
+    '0000-00-00'/0/None/garbage -> None."""
+    if s is None:
+        return None
+    if isinstance(s, (int, float)) and not isinstance(s, bool):
+        y = int(s)
+        return y if 1970 <= y <= 2100 else None
+    if not isinstance(s, str):
+        return None
+    m = re.match(r"(\d{4})", s.strip())
+    if not m:
+        return None
+    y = int(m.group(1))
+    return y if 1970 <= y <= 2100 else None
+
+
+def alias_parts(alias):
+    if not alias or not isinstance(alias, str):
+        return []
+    return [p.strip() for p in alias.split(",") if p.strip()]
+
+
+def candidate_names(item):
+    """All comparable name strings of a search-result item."""
+    names = []
+    for field in ("game_name", "game_alias"):
+        v = item.get(field)
+        if field == "game_name":
+            if v:
+                names.append(str(v))
+        else:
+            names.extend(alias_parts(v))
+    return names
+
+
+def name_score(site_title, item):
+    """Best Jaro-Winkler over normalized site title (plain + roman-converted)
+    against every candidate name variant (plain + roman-converted)."""
+    site_n = normalize_title(site_title)
+    if not site_n:
         return 0.0
-        
-def extract_release_year_from_page(page):
-    """Извлекает год релиза со страницы игры HLTB"""
-    import re
+    site_r = roman_convert(site_n)
+    best = 0.0
+    for nm in candidate_names(item):
+        n = normalize_title(nm)
+        if not n:
+            continue
+        r = roman_convert(n)
+        for sv in (site_n, site_r):
+            best = max(best, jaro_winkler(sv, n), jaro_winkler(sv, r))
+        if n == site_n or r == site_r or r == site_n or n == site_r:
+            best = 1.0
+    return best
+
+
+def item_popularity(item):
+    """Proxy for how 'real' a result is: sum of all playstyle counts."""
+    total = 0
+    for k, v in item.items():
+        if k.endswith("_count") and isinstance(v, (int, float)):
+            total += v
+    return total
+
+
+def year_state(site_year, cand_year):
+    if site_year is None or cand_year is None:
+        return "unknown"
+    diff = abs(site_year - cand_year)
+    if diff <= YEAR_TIGHT:
+        return "match"
+    if diff <= YEAR_LOOSE:
+        return "close"
+    return "off"
+
+
+def select_tiers(cands, site_title, site_year):
+    """Sort candidates into selection tiers (highest priority first).
+
+    Returns list of (tier_name, [items]) — items inside a tier sorted by
+    priority. Tier A (year match) is sorted by (year_diff ASC, score DESC):
+    an exact-year candidate beats a higher-scoring one year off — e.g. for
+    "The Walking Dead" (2012) the 2012 Telltale series (score 0.88) must
+    win over "Season 2"/"400 Days" (2013, scores 0.93). Tiers B/C sort by
+    (-score, -popularity). An item is a dict: {"item": raw, "score": float,
+    "year": int|None, "pop": int}.
+    """
+    for c in cands:
+        c["state"] = year_state(site_year, c["year"])
+        c["ydiff"] = (abs(site_year - c["year"])
+                      if site_year is not None and c["year"] is not None
+                      else 999)
+    a = [c for c in cands if c["state"] == "match" and c["score"] >= 0.72]
+    b = [c for c in cands if c["state"] == "unknown" and c["score"] >= 0.90]
+    c_ = [c for c in cands if c["score"] >= 0.95]
+    key_a = lambda c: (c["ydiff"], -c["score"], -c["pop"])
+    key_s = lambda c: (-c["score"], -c["pop"])
+    tiers = []
+    if a:
+        tiers.append(("A", sorted(a, key=key_a)))
+    if b:
+        tiers.append(("B", sorted(b, key=key_s)))
+    if c_:
+        tiers.append(("C", sorted(c_, key=key_s)))
+    return tiers
+def fetch_game_page(http, gid):
+    """Fetch /game/<id>; return (entry_dict, html) or (None, None).
+
+    entry = pageProps.game.data.game[0] from the __NEXT_DATA__ blob.
+    """
+    url = f"{BASE_URL}/game/{gid}"
+    body = http.get(url, referer=BASE_URL + "/")
+    if not body:
+        return None, None
+    i = body.find("__NEXT_DATA__")
+    if i == -1:
+        debug(f"game {gid}: no __NEXT_DATA__ in page")
+        return None, None
+    j = body.find(">", i)
+    k = body.find("</script>", j)
+    if j == -1 or k == -1:
+        return None, None
     try:
-        if not hasattr(extract_release_year_from_page, 'year_cache'):
-            extract_release_year_from_page.year_cache = {}
-        
-        if not hasattr(extract_release_year_from_page, 'quick_cache'):
-            extract_release_year_from_page.quick_cache = {}
-        
-        page_url = page.url
-        
-        if page_url in extract_release_year_from_page.quick_cache:
-            return extract_release_year_from_page.quick_cache[page_url]
-        
-        if page_url in extract_release_year_from_page.year_cache:
-            year = extract_release_year_from_page.year_cache[page_url]
-            extract_release_year_from_page.quick_cache[page_url] = year
-            return year
-        
-        try:
-            json_script = page.locator('script#__NEXT_DATA__').first
-            if json_script.count() > 0:
-                json_text = json_script.text_content()
-                import json
-                data = json.loads(json_text)
-                
-                games = data.get('props', {}).get('pageProps', {}).get('game', {}).get('data', {}).get('game', [])
-                if games:
-                    game_data = games[0]
-                    
-                    year_fields = ['game_name_date', 'release_date', 'date', 'year']
-                    for field in year_fields:
-                        if field in game_data and game_data[field]:
-                            year = game_data[field]
-                            if isinstance(year, (int, str)) and str(year).isdigit():
-                                year_int = int(year)
-                                if 1950 <= year_int <= 2030:
-                                    extract_release_year_from_page.year_cache[page_url] = year_int
-                                    extract_release_year_from_page.quick_cache[page_url] = year_int
-                                    return year_int
-        except Exception as e:
-            log_message(f" Ошибка извлечения года из JSON: {e}")
-        
-        try:
-            page_text = page.content()
-            
-            date_pattern = r'(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:st|nd|rd|th)?,\s+(\d{4})'
-            matches = re.findall(date_pattern, page_text, re.IGNORECASE)
-            if matches:
-                years = [int(year) for year in matches if 1950 <= int(year) <= 2030]
-                if years:
-                    earliest_year = min(years)
-                    extract_release_year_from_page.year_cache[page_url] = earliest_year
-                    extract_release_year_from_page.quick_cache[page_url] = earliest_year
-                    return earliest_year
-            
-            year_pattern = r'\b(19\d{2}|20\d{2})\b'
-            matches = re.findall(year_pattern, page_text)
-            if matches:
-                years = [int(match) for match in matches if 1950 <= int(match) <= 2030]
-                if years:
-                    earliest_year = min(years)
-                    extract_release_year_from_page.year_cache[page_url] = earliest_year
-                    extract_release_year_from_page.quick_cache[page_url] = earliest_year
-                    return earliest_year
-        except Exception as e:
-            log_message(f"⚠️ Ошибка извлечения года из JSON: {e}")
-        
-        try:
-            years = []
-            
-            year_selectors = [
-                'span[data-testid="release-date"]',
-                '.release-date',
-                '.game-release-date',
-                'time[datetime]',
-                '[data-testid="game-release-year"]'
-            ]
-            
-            for selector in year_selectors:
-                elements = page.locator(selector).all()
-                for element in elements:
-                    text = element.text_content()
-                    if text:
-                        year_match = re.search(r'\b(19|20)\d{2}\b', text)
-                        if year_match:
-                            year = int(year_match.group())
-                            if 1950 <= year <= 2030:
-                                years.append(year)
-            
-            if years:
-                earliest_year = min(years)
-                extract_release_year_from_page.year_cache[page_url] = earliest_year
-                return earliest_year
-        except Exception as e:
-            log_message(f" Ошибка извлечения года из HTML: {e}")
-        
-        extract_release_year_from_page.year_cache[page_url] = None
-        extract_release_year_from_page.quick_cache[page_url] = None
-        return None
-        
-    except Exception as e:
-        log_message(f" Ошибка извлечения года релиза: {e}")
-        return None
-
-def normalize_title_for_comparison(title):
-    """Нормализует название для сравнения, конвертируя римские цифры в арабские и убирая скобки"""
+        blob = json.loads(body[j + 1:k])
+        games = blob["props"]["pageProps"]["game"]["data"]["game"]
+        entry = games[0] if games else None
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
+        debug(f"game {gid}: __NEXT_DATA__ parse failure: {e}")
+        return None, None
+    if not isinstance(entry, dict):
+        return None, None
     try:
-        import re
-        
-        normalized = re.sub(r'\([^)]*\)', '', title).strip()
-        
-        normalized = re.sub(r'\s+', ' ', normalized).strip()
-        
-        roman_to_arabic = {
-            'I': '1', 'II': '2', 'III': '3', 'IV': '4', 'V': '5',
-            'VI': '6', 'VII': '7', 'VIII': '8', 'IX': '9', 'X': '10'
-        }
-        
-        for roman, arabic in roman_to_arabic.items():
-            pattern = r'\b' + roman + r'\b'
-            normalized = re.sub(pattern, arabic, normalized)
-        
-        return normalized
-        
-    except Exception as e:
-        log_message(f" Ошибка нормализации названия: {e}")
-        return title
-
-def extract_hltb_data_from_page(page):
-    """Извлекает данные HLTB со страницы игры"""
-    try:
-        hltb_data = {}
-        
-        top_block_data = extract_top_block_data(page)
-        if top_block_data:
-            hltb_data.update(top_block_data)
-        
-        table_data = extract_table_data(page)
-        if table_data:
-            hltb_data.update(table_data)
-        
-        if top_block_data and not table_data:
-            pass
-        elif top_block_data and table_data:
-            has_single_player_data = any(key in table_data for key in ["ms", "mpe", "comp"])
-            if not has_single_player_data:
-                log_message(" В таблицах нет single player данных, используем только верхние блоки")
-                hltb_data = top_block_data.copy()
-        
-        store_links = extract_store_links(page)
-        if store_links:
-            hltb_data["stores"] = store_links
-        
-        import re
-        url_match = re.search(r'/game/(\d+)', page.url)
-        if url_match:
-            hltb_data["hltb_id"] = url_match.group(1)
-        
-        return hltb_data if hltb_data else None
-        
-    except Exception as e:
-        log_message(f" Ошибка извлечения данных со страницы: {e}")
-        return None
-
-def extract_top_block_data(page):
-    """Извлекает данные из верхних блоков (Single, Co-Op, Vs.)"""
-    try:
-        top_data = {}
-        
-        game_stats = page.locator('.GameStats_game_times__KHrRY')
-        if game_stats.count() == 0:
-            log_message(" Блок GameStats не найден")
-            return None
-        
-        stats_items = game_stats.locator('li')
-        item_count = stats_items.count()
-        
-        
-        for i in range(item_count):
-            try:
-                item = stats_items.nth(i)
-                
-                category_element = item.locator('h4')
-                time_element = item.locator('h5')
-                
-                if category_element.count() > 0 and time_element.count() > 0:
-                    category = category_element.inner_text().strip()
-                    time_text = time_element.inner_text().strip()
-                    
-                    
-                    if time_text == "--" or not time_text:
-                        continue
-                    
-                    if category == "Co-Op":
-                        coop_data = extract_time_from_h5(time_text)
-                        if coop_data and "coop" not in top_data:
-                            top_data["coop"] = coop_data
-                    elif category == "Vs.":
-                        vs_data = extract_time_from_h5(time_text)
-                        if vs_data and "vs" not in top_data:
-                            top_data["vs"] = vs_data
-                    elif category in ["Single-Player", "Single Player"]:
-                        single_data = extract_time_from_h5(time_text)
-                        if single_data and "ms" not in top_data:
-                            top_data["ms"] = single_data
-                            
-            except Exception as e:
-                log_message(f" Ошибка обработки элемента статистики {i}: {e}")
-                continue
-        
-        return top_data if top_data else None
-        
-    except Exception as e:
-        log_message(f" Ошибка извлечения данных из верхних блоков: {e}")
-        return None
-
-def extract_time_from_h5(time_text):
-    """Извлекает время из текста h5 элемента"""
-    try:
-        import re
-        
-        
-        time_match = re.search(r'(\d+(?:\.\d+)?)\s*Hours?', time_text)
-        if time_match:
-            hours = float(time_match.group(1))
-            
-            if hours >= 1:
-                if hours == int(hours):
-                    formatted_time = f"{int(hours)}h"
-                else:
-                    formatted_time = f"{hours:.1f}h"
-            else:
-                formatted_time = f"{int(hours * 60)}m"
-            
-            return {"t": formatted_time}
-        
-        time_match = re.search(r'(\d+(?:\.\d+)?)\s*(?:Minutes?|Mins?|m)\b', time_text)
-        if time_match:
-            minutes = float(time_match.group(1))
-            formatted_time = f"{int(minutes)}m"
-            
-            return {"t": formatted_time}
-        
-        time_match = re.search(r'(\d+(?:\.\d+)?)\s*h\b', time_text)
-        if time_match:
-            hours = float(time_match.group(1))
-            if hours == int(hours):
-                formatted_time = f"{int(hours)}h"
-            else:
-                formatted_time = f"{hours:.1f}h"
-            
-            return {"t": formatted_time}
-        
-        log_message(" Время не найдено")
-        return None
-        
-    except Exception as e:
-        log_message(f" Ошибка извлечения времени: {e}")
-        return None
-
-def extract_table_data(page):
-    """Извлекает данные из таблиц"""
-    try:
-        table_data = {}
-        
-        tables = page.locator("table")
-        table_count = tables.count()
-        
-        for table_idx in range(table_count):
-            try:
-                table = tables.nth(table_idx)
-                table_text = table.inner_text()
-                
-                if any(keyword in table_text for keyword in ["Main Story", "Main + Extras", "Completionist", "Co-Op", "Competitive", "Vs."]):
-                    
-                    rows = table.locator("tr")
-                    row_count = rows.count()
-                    
-                    for row_idx in range(row_count):
-                        try:
-                            row_text = rows.nth(row_idx).inner_text().strip()
-                            
-                            if "Main Story" in row_text and "ms" not in table_data:
-                                table_data["ms"] = extract_hltb_row_data(row_text)
-                            elif "Main + Extras" in row_text and "mpe" not in table_data:
-                                table_data["mpe"] = extract_hltb_row_data(row_text)
-                            elif "Completionist" in row_text and "comp" not in table_data:
-                                table_data["comp"] = extract_hltb_row_data(row_text)
-                            elif "Co-Op" in row_text and "coop" not in table_data:
-                                table_data["coop"] = extract_hltb_row_data(row_text)
-                            elif "Competitive" in row_text and "vs" not in table_data:
-                                table_data["vs"] = extract_hltb_row_data(row_text)
-                                
-                        except Exception as e:
-                            log_message(f" Ошибка обработки строки {row_idx}: {e}")
-                            continue
-                            
-            except Exception as e:
-                log_message(f" Ошибка обработки таблицы {table_idx}: {e}")
-                continue
-        
-        return table_data if table_data else None
-        
-    except Exception as e:
-        log_message(f"❌ Ошибка извлечения данных из таблиц: {e}")
-        return None
-
-def extract_store_links(page):
-    """Извлекает ссылки на магазины со страницы игры"""
-    try:
-        store_links = {}
-        
-        store_selectors = {
-            "steam": "a[href*='store.steampowered.com']",
-            "epic": "a[href*='epicgames.com']",
-            "gog": "a[href*='gog.com']",
-            "humble": "a[href*='humblebundle.com']",
-            "itch": "a[href*='itch.io']",
-            "origin": "a[href*='origin.com']",
-            "uplay": "a[href*='uplay.com']",
-            "battlenet": "a[href*='battle.net']",
-            "psn": "a[href*='playstation.com']",
-            "xbox": "a[href*='xbox.com']",
-            "nintendo": "a[href*='nintendo.com']"
-        }
-        
-        for store_name, selector in store_selectors.items():
-            try:
-                link_element = page.locator(selector).first
-                if link_element.count() > 0:
-                    href = link_element.get_attribute("href")
-                    if href:
-                        if store_name in ["steam", "epic", "gog", "humble", "itch", "origin", "uplay", "battlenet", "psn", "xbox", "nintendo"]:
-                            price_element = link_element.locator('.StoreButton_price__agxuh')
-                            if price_element.count() > 0:
-                                price_text = price_element.inner_text().strip()
-                                if price_text == "N/A":
-                                    pass
-                                    continue
-                        
-                        if store_name == "gog" and "adtraction.com" in href:
-                            import re
-                            match = re.search(r'url=([^&]+)', href)
-                            if match:
-                                href = match.group(1)
-                                from urllib.parse import unquote
-                                href = unquote(href)
-                        
-                        if store_name == "gog":
-                            if not is_valid_gog_link(page, href):
-                                continue
-                        
-                        store_links[store_name] = href
-            except:
-                continue
-        
-        return store_links if store_links else None
-        
-    except Exception as e:
-        log_message(f" Ошибка извлечения ссылок на магазины: {e}")
-        return None
-
-def extract_hltb_row_data(row_text):
-    """Извлекает данные из строки таблицы HLTB (новый формат)"""
-    try:
-        import re
-        
-        polled_match = re.search(r'^[A-Za-z\s/\+]+\s+(\d+(?:\.\d+)?[Kk]?)\s+', row_text)
-        if not polled_match:
-            polled_match = re.search(r'^[A-Za-z\s/\+]+\t+(\d+(?:\.\d+)?[Kk]?)\t+', row_text)
-        if not polled_match:
-            polled_match = re.search(r'(\d+(?:\.\d+)?[Kk]?)\s+(?:\d+h|\d+\s*Hours?)', row_text)
-        
-        polled = None
-        if polled_match:
-            polled_str = polled_match.group(1)
-            if 'K' in polled_str.upper():
-                number = float(polled_str.replace('K', '').replace('k', ''))
-                polled = int(number * 1000)
-            else:
-                polled = int(float(polled_str))
-        
-        times = []
-        
-        time_part = re.sub(r'^[A-Za-z\s/\+]+\s+\d+(?:\.\d+)?[Kk]?\s+', '', row_text)
-        if time_part == row_text:
-            time_part = re.sub(r'^[A-Za-z\s/\+]+\t+\d+(?:\.\d+)?[Kk]?\t+', '', row_text)
-        
-        
-        
-        combined_pattern = r'(\d+h\s*\d+m|\d+(?:\.\d+)?[½]?\s*Hours?|\d+h|\d+m)'
-        
-        matches = re.findall(combined_pattern, time_part)
-        for match in matches:
-            clean_match = re.sub(r'\s+', ' ', match.strip())
-            times.append(clean_match)
-        
-        if len(times) < 1:
-            return None
-        
-        is_single_player = any(keyword in row_text for keyword in ["Main Story", "Main + Extras", "Completionist"])
-        is_multi_player = any(keyword in row_text for keyword in ["Co-Op", "Competitive"])
-        
-        result = {}
-        
-        average_time = times[0] if len(times) > 0 else None
-        median_time = times[1] if len(times) > 1 else None
-        
-        final_time = calculate_average_time(average_time, median_time)
-        result["t"] = round_time(final_time) if final_time else None
-        
-        if polled:
-            result["p"] = polled
-        
-        if is_single_player and len(times) >= 4:
-            result["r"] = round_time(times[2])
-            result["l"] = round_time(times[3])
-            
-        elif is_multi_player and len(times) >= 4:
-            result["min"] = round_time(times[2])
-            result["max"] = round_time(times[3])
-            
-        return result
-        
-    except Exception as e:
-        log_message(f" Ошибка извлечения данных из строки: {e}")
-        return None
-
-def calculate_average_time(time1_str, time2_str):
-    """Вычисляет среднее время между двумя временными значениями"""
-    try:
-        def parse_time_to_minutes(time_str):
-            if not time_str:
-                return 0
-            
-            time_str = time_str.replace("Hours", "").strip()
-            
-            total_minutes = 0
-            
-            if "h" in time_str and "m" in time_str:
-                import re
-                hours_match = re.search(r'(\d+)h', time_str)
-                minutes_match = re.search(r'(\d+)m', time_str)
-                
-                if hours_match:
-                    total_minutes += int(hours_match.group(1)) * 60
-                if minutes_match:
-                    total_minutes += int(minutes_match.group(1))
-                    
-            elif "h" in time_str:
-                import re
-                hours_match = re.search(r'(\d+)h', time_str)
-                if hours_match:
-                    total_minutes = int(hours_match.group(1)) * 60
-                    
-            elif time_str.replace(".", "").isdigit():
-                total_minutes = float(time_str) * 60
-                
-            return total_minutes
-        
-        minutes1 = parse_time_to_minutes(time1_str)
-        minutes2 = parse_time_to_minutes(time2_str)
-        
-        if minutes1 == 0 and minutes2 == 0:
-            return round_time(time1_str or time2_str) if (time1_str or time2_str) else None
-        
-        if minutes2 == 0:
-            return round_time(time1_str) if time1_str else None
-        
-        avg_minutes = (minutes1 + minutes2) / 2
-        
-        hours = avg_minutes / 60
-        
-        if hours >= 1:
-            if hours == int(hours):
-                return f"{int(hours)}h"
-            else:
-                return f"{hours:.1f}h"
-        else:
-            return f"{int(avg_minutes)}m"
-            
-    except Exception as e:
-        log_message(f" Ошибка вычисления среднего времени: {e}")
-        return time1_str or time2_str
+        if int(entry.get("game_id", -1)) != int(gid):
+            debug(f"game {gid}: id mismatch on page "
+                  f"({entry.get('game_id')}) — rejecting")
+            return None, None
+    except (TypeError, ValueError):
+        return None, None
+    return entry, body
 
 
-def determine_error_type(page, game_title):
-    """Определяет тип ошибки при поиске игры"""
-    try:
-        page_content = page.content().lower()
-        
-        if "blocked" in page_content or "access denied" in page_content:
-            return "IP блокировка"
-        
-        if "cloudflare" in page_content and "checking your browser" in page_content:
-            return "Cloudflare блокировка"
-        
-        if "timeout" in page_content or "timed out" in page_content:
-            return "Таймаут запроса"
-        
-        if "network error" in page_content or "connection error" in page_content:
-            return "Ошибка сети"
-        
-        search_results = page.locator('a[href^="/game/"]')
-        if search_results.count() == 0:
-            return "Игра не найдена в поиске"
-        
-        tables = page.locator("table")
-        if tables.count() == 0:
-            return "Нет таблиц с данными на странице"
-        
-        return "Неизвестная ошибка"
-        
-    except Exception as e:
-        log_message(f" Ошибка определения типа ошибки: {e}")
-        return "Ошибка анализа страницы"
-
-def extract_time_and_polled_from_row(row_text):
-    """Извлекает время и количество голосов из строки таблицы"""
-    try:
-        time_match = re.search(r'(\d+h\s*\d*m)', row_text)
-        if time_match:
-            time_str = time_match.group(1)
-            rounded_time = round_time(time_str)
-            
-            polled_count = None
-            
-            polled_match = re.search(r'(\d+(?:\.\d+)?[Kk]?)\s*(?:Polled|polled)', row_text, re.IGNORECASE)
-            if polled_match:
-                polled_str = polled_match.group(1)
-                polled_count = parse_polled_number(polled_str)
-            
-            if not polled_count:
-                first_number_match = re.search(r'^(\d+(?:\.\d+)?[Kk]?)', row_text.strip())
-                if first_number_match:
-                    polled_str = first_number_match.group(1)
-                    polled_count = parse_polled_number(polled_str)
-            
-            if not polled_count:
-                any_number_match = re.search(r'(\d+(?:\.\d+)?[Kk]?)', row_text)
-                if any_number_match:
-                    polled_str = any_number_match.group(1)
-                    polled_count = parse_polled_number(polled_str)
-            
-            result = {"t": rounded_time}
-            if polled_count:
-                result["p"] = polled_count
-            
-            return result
-        return None
-    except Exception as e:
-        log_message(f" Ошибка извлечения данных из строки: {e}")
-        return None
-
-def parse_polled_number(polled_str):
-    """Парсит число голосов из строки"""
-    try:
-        if 'K' in polled_str.upper():
-            return int(float(polled_str.upper().replace('K', '')) * 1000)
-        else:
-            return int(float(polled_str))
-    except:
-        return None
-
-def extract_time_from_row(row_text):
-    """Извлекает только время из строки таблицы (для обратной совместимости)"""
-    try:
-        time_match = re.search(r'(\d+h\s*\d*m)', row_text)
-        if time_match:
-            time_str = time_match.group(1)
-            return round_time(time_str)
-        return None
-    except:
-        return None
+def regional_years(entry):
+    """All release years on the game page (world/na/eu/jp), None-safe."""
+    years = []
+    for field in ("release_world", "release_na", "release_eu", "release_jp"):
+        y = year_from_date(entry.get(field))
+        if y is not None:
+            years.append(y)
+    return years
 
 
-def save_results(games_data):
-    """Сохраняет финальные результаты в компактном формате"""
-    try:
-        with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-            for i, game in enumerate(games_data):
-                if i > 0:
-                    f.write("\n")
-                json.dump(game, f, separators=(',', ':'), ensure_ascii=False)
-        
-        categories, total_polled, na_count = count_hltb_data(games_data)
-        successful = len([g for g in games_data if "hltb" in g])
-        
-        log_message(f" Результаты сохранены в {OUTPUT_FILE}")
-        log_message(f" Статистика: {successful}/{len(games_data)} игр с данными HLTB")
-        log_message(f" Main Story: {categories['ms']} ({total_polled['ms']} голосов), Main+Extras: {categories['mpe']} ({total_polled['mpe']} голосов)")
-        log_message(f" Completionist: {categories['comp']} ({total_polled['comp']} голосов)")
-        log_message(f" Co-Op: {categories['coop']} ({total_polled['coop']} голосов), Vs: {categories['vs']} ({total_polled['vs']} голосов)")
-        log_message(f" N/A (не найдено): {na_count} игр")
-        
-    except Exception as e:
-        log_message(f"❌ Ошибка сохранения результатов: {e}")
-        raise
-
-def log_progress(current, total, start_time):
-    """Логирует прогресс выполнения"""
-    elapsed = time.time() - start_time
-    rate = current / elapsed * 60 if elapsed > 0 else 0
-    eta = (total - current) / rate if rate > 0 else 0
-    
-    log_message(f"📊 {current}/{total} | {rate:.1f} игр/мин | ETA: {eta:.0f} мин")
-
-def update_html_with_hltb(html_file, hltb_data):
-    """Обновляет HTML файл с новыми данными HLTB в компактном формате"""
-    try:
-        with open(html_file, 'r', encoding='utf-8') as f:
-            content = f.read()
-        
-        start = content.find('const gamesList = [')
-        if start == -1:
-            raise ValueError("Не найден const gamesList в HTML файле")
-        
-        bracket_count = 0
-        end = start
-        for i, char in enumerate(content[start:], start):
-            if char == '[':
-                bracket_count += 1
-            elif char == ']':
-                bracket_count -= 1
-                if bracket_count == 0:
-                    end = i + 1
-                    break
-        
-        if bracket_count != 0:
-            raise ValueError("Не найден конец массива gamesList")
-        
-        formatted_games = []
-        for game in hltb_data:
-            game_json = json.dumps(game, separators=(',', ':'), ensure_ascii=False)
-            formatted_games.append(f'    {game_json}')
-        
-        new_games_list = '[\n' + ',\n'.join(formatted_games) + '\n]'
-        new_content = content[:start] + f'const gamesList = {new_games_list}' + content[end:]
-        
-        with open(html_file, 'w', encoding='utf-8') as f:
-            f.write(new_content)
-        
-        log_message(f"[OK] HTML файл обновлен: {html_file}")
+def year_gate_ok(entry, site_year, tol=YEAR_TIGHT):
+    """User rule: a game may have several regional release dates; the year
+    matches if ANY of them is within `tol` of the list's year. Unknown site
+    year -> always ok."""
+    if site_year is None:
         return True
-        
-    except Exception as e:
-        log_message(f"[ERROR] Ошибка обновления HTML: {e}")
+    years = regional_years(entry)
+    if not years:
         return False
+    return any(abs(y - site_year) <= tol for y in years)
+
+
+def parse_time_to_hours(time_str):
+    """'Xh Ym' / 'X.Yh' / plain number (hours) -> (hours:int, minutes:int)."""
+    if not time_str or time_str == "N/A":
+        return 0, 0
+    time_str = time_str.replace("Hours", "").strip()
+    hours_match = re.search(r"(\d+(?:\.\d+)?)h", time_str)
+    minutes_match = re.search(r"(\d+)m", time_str)
+    hours = float(hours_match.group(1)) if hours_match else 0
+    minutes = int(minutes_match.group(1)) if minutes_match else 0
+    if hours == 0 and minutes == 0:
+        number_match = re.search(r"(\d+(?:\.\d+)?)", time_str)
+        if number_match:
+            hours = float(number_match.group(1))
+    if hours != int(hours):
+        minutes += int((hours - int(hours)) * 60)
+        hours = int(hours)
+    return hours, minutes
+
+
+def round_time(time_str):
+    """Old rounding: minute-only values pass through; otherwise bucket to
+    0-14m -> Nh, 15-44m -> N.5h, 45-59m -> N+1h."""
+    if not time_str or time_str == "N/A":
+        return None
+    if time_str.endswith("m") and "h" not in time_str:
+        return time_str
+    hours, minutes = parse_time_to_hours(time_str)
+    hours = int(hours)
+    if minutes <= 14:
+        return f"{hours}h"
+    elif minutes <= 44:
+        return f"{hours}.5h"
+    else:
+        return f"{hours + 1}h"
+
+
+def fmt_main_time(sec):
+    """Category time `t`: old pipeline computed the average of the table's
+    Average+Median strings, then round_time. The site's comp_*/invested_*
+    value IS that average (verified: comp_main == (avg+med)/2 exactly), so
+    we format it the same way: .1f hours -> round_time."""
+    minutes = sec / 60.0
+    hours = minutes / 60.0
+    if hours >= 1:
+        s = f"{int(hours)}h" if hours == int(hours) else f"{hours:.1f}h"
+    else:
+        s = f"{int(minutes)}m"
+    return round_time(s)
+
+
+def fmt_sec_bucket(sec):
+    """r/l/min/max: old code applied round_time to a minute-rounded table
+    string; equivalent direct-from-seconds bucketing."""
+    total_min = sec / 60.0
+    if total_min < 60:
+        m = int(round(total_min))
+        return "1h" if m >= 60 else f"{m}m"
+    hours = int(total_min // 60)
+    minutes = total_min - hours * 60
+    if minutes <= 14:
+        return f"{hours}h"
+    if minutes <= 44:
+        return f"{hours}.5h"
+    return f"{hours + 1}h"
+
+
+def _num(entry, key):
+    v = entry.get(key)
+    if isinstance(v, (int, float)) and v > 0:
+        return float(v)
+    return 0.0
+
+
+def multiplayer_table_present(html):
+    """coop/vs are included only when the site itself shows a Multi-Player
+    section (HL2 has invested_co data but no table -> stays out)."""
+    if not html:
+        return False
+    return ("Multi-Player" in html
+            or ("Co-Op" in html and "Competitive" in html))
+
+
+STORE_PATTERNS = (
+    ("steam", r"https?://store\.steampowered\.com/[^\"'<>\s]+"),
+    ("gog", r"https?://(?:www\.)?gog\.com/(?:[a-z]{2}/)?game/[^\"'<>\s]+"),
+    ("humble", r"https?://(?:www\.)?humblebundle\.com/[^\"'<>\s]+"),
+    ("itch", r"https?://(?:[^\"'<>\s]+\.)?itch\.io/[^\"'<>\s]+"),
+    ("epic", r"https?://(?:[^\"'<>\s]+\.)?epicgames\.com/(?:store|product)[^\"'<>\s]*"),
+)
+
+
+def extract_stores(html):
+    """First store link per store from the page HTML (conservative set)."""
+    if not html:
+        return None
+    links = {}
+    for name, pat in STORE_PATTERNS:
+        m = re.search(pat, html)
+        if not m:
+            continue
+        url = m.group(0).rstrip("'\"),>")
+        if name == "gog" and "adtraction" in url:
+            um = re.search(r"url=([^&]+)", url)
+            if um:
+                url = urllib.parse.unquote(um.group(1))
+        links[name] = url
+    return links or None
+
+
+SP_CATEGORIES = (
+    ("ms", "comp_main", "comp_main_count", "comp_main_l", "comp_main_h"),
+    ("mpe", "comp_plus", "comp_plus_count", "comp_plus_l", "comp_plus_h"),
+    ("comp", "comp_100", "comp_100_count", "comp_100_l", "comp_100_h"),
+)
+MP_CATEGORIES = (
+    ("coop", "invested_co", "invested_co_count", "invested_co_l", "invested_co_h"),
+    ("vs", "invested_mp", "invested_mp_count", "invested_mp_l", "invested_mp_h"),
+)
+
+
+def entry_has_playtime_data(entry):
+    """True when the game-page entry carries at least one positive playtime
+    value (single- or multi-player). An entry with a valid game_id but zero
+    stats everywhere is a degraded/stub page — it must never reach the
+    output (incident 2026-12-11: the GitHub overnight run produced an
+    id-only {"hltb_id": "31590"} record for Overwatch)."""
+    if not isinstance(entry, dict):
+        return False
+    return any(_num(entry, v_key) > 0
+               for _o, v_key, _c, _l, _h in SP_CATEGORIES + MP_CATEGORIES)
+
+
+def hltb_has_data(h):
+    """True when a built hltb dict carries at least one real category
+    (dict value). The N/A shape ({"ms": "N/A", ...}) and an id-only dict
+    ({"hltb_id": "..."}) are both False."""
+    if not isinstance(h, dict):
+        return False
+    return any(isinstance(h.get(k), dict)
+               for k in ("ms", "mpe", "comp", "coop", "vs"))
+
+
+def build_hltb(entry, html, gid):
+    """Assemble the hltb dict (old format) from a game-page entry.
+    Never writes a category with no positive time value."""
+    h = {}
+    for out_key, v_key, c_key, l_key, hi_key in SP_CATEGORIES:
+        v = _num(entry, v_key)
+        if v <= 0:
+            continue
+        d = {"t": fmt_main_time(v)}
+        c = _num(entry, c_key)
+        if c > 0:
+            d["p"] = int(c)
+        lo = _num(entry, l_key)
+        hi = _num(entry, hi_key)
+        if lo > 0:
+            d["r"] = fmt_sec_bucket(lo)
+        if hi > 0:
+            d["l"] = fmt_sec_bucket(hi)
+        h[out_key] = d
+    if multiplayer_table_present(html):
+        for out_key, v_key, c_key, l_key, hi_key in MP_CATEGORIES:
+            v = _num(entry, v_key)
+            c = _num(entry, c_key)
+            if v <= 0 or c <= 0:
+                continue
+            d = {"t": fmt_main_time(v)}
+            d["p"] = int(c)
+            lo = _num(entry, l_key)
+            hi = _num(entry, hi_key)
+            if lo > 0:
+                d["min"] = fmt_sec_bucket(lo)
+            if hi > 0:
+                d["max"] = fmt_sec_bucket(hi)
+            h[out_key] = d
+    stores = extract_stores(html)
+    if stores:
+        h["stores"] = stores
+    h["hltb_id"] = str(gid)
+    return h
+def make_candidate(item):
+    return {"item": item,
+            "gid": item.get("game_id"),
+            "name": item.get("game_name") or "",
+            "year": year_from_date(item.get("release_world")),
+            "score": 0.0,
+            "pop": item_popularity(item)}
+
+
+def find_match(http, site_title, site_year, cands, existing_id=None):
+    """Walk selection tiers; each candidate is confirmed on its game page
+    (regional-date year gate). Returns (entry, html, gid, tier) or None."""
+    tiers = select_tiers(cands, site_title, site_year)
+    for tier_name, tier_items in tiers:
+        limit = 3 if tier_name in ("A", "C") else 2
+        for c in tier_items[:limit]:
+            if not c["gid"]:
+                continue
+            entry, html = fetch_game_page(http, c["gid"])
+            if not entry:
+                debug(f"tier {tier_name}: gid {c['gid']} page unusable")
+                continue
+            yrs = regional_years(entry)
+            if not yrs and not entry_has_playtime_data(entry):
+                debug(f"tier {tier_name}: gid {c['gid']} page is EMPTY "
+                      f"(no dates, no stats) — rejected")
+                continue
+            if yrs:
+                if not year_gate_ok(entry, site_year):
+                    debug(f"tier {tier_name}: gid {c['gid']} regional dates "
+                          f"{yrs} vs site year {site_year} — rejected")
+                    continue
+            elif tier_name != "A":
+                debug(f"tier {tier_name}: gid {c['gid']} has no release "
+                      f"dates — rejected")
+                continue
+            return entry, html, c["gid"], tier_name
+    if existing_id:
+        try:
+            gid = int(existing_id)
+        except (TypeError, ValueError):
+            gid = None
+        if gid:
+            entry, html = fetch_game_page(http, gid)
+            if entry and not regional_years(entry) \
+                    and not entry_has_playtime_data(entry):
+                debug(f"tier D: existing id {gid} page is EMPTY — rejected")
+                entry = None
+            if entry:
+                probe = {"game_name": entry.get("game_name"),
+                         "game_alias": entry.get("game_alias")}
+                sc = name_score(site_title, probe)
+                yrs = regional_years(entry)
+                year_ok = (site_year is None or not yrs
+                           or any(abs(y - site_year) <= YEAR_LOOSE
+                                  for y in yrs))
+                debug(f"tier D: existing id {gid} score={sc:.2f} "
+                      f"years={yrs} year_ok={year_ok}")
+                if sc >= 0.85 and year_ok:
+                    return entry, html, gid, "D"
+    return None
+
+
+def search_candidates(http, site_title, site_year):
+    """Run the query variants; merge unique candidates by game_id.
+    Stops early once a strong tier-A candidate exists.
+    Returns (cands list, queries used)."""
+    cands = {}
+    queries_used = []
+    for qi, terms in enumerate(build_queries(site_title)):
+        items = http.search(terms, page=1)
+        queries_used.append(terms)
+        debug(f"query {terms} -> {len(items)} items")
+        for it in items:
+            gid = it.get("game_id")
+            if gid is None or gid in cands:
+                continue
+            c = make_candidate(it)
+            c["score"] = name_score(site_title, it)
+            cands[gid] = c
+        if qi == 0 and len(items) >= PAGE_SIZE:
+            items2 = http.search(terms, page=2)
+            debug(f"query {terms} page2 -> {len(items2)} items")
+            for it in items2:
+                gid = it.get("game_id")
+                if gid is None or gid in cands:
+                    continue
+                c = make_candidate(it)
+                c["score"] = name_score(site_title, it)
+                cands[gid] = c
+        tiers = select_tiers(list(cands.values()), site_title, site_year)
+        if tiers and tiers[0][0] == "A" and tiers[0][1][0]["score"] >= 0.85:
+            debug("early exit: strong tier-A candidate found")
+            break
+    return list(cands.values()), queries_used
+
+
+def progress_key(game):
+    return f"{game.get('title')}|{game.get('year')}"
+
+
+def load_progress():
+    if not os.path.exists(PROGRESS_FILE):
+        return {}
+    try:
+        with open(PROGRESS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        done = data.get("done", {})
+        log(f"Resume: {len(done)} games already in {PROGRESS_FILE}")
+        return done
+    except (json.JSONDecodeError, OSError) as e:
+        log(f"WARNING: unreadable {PROGRESS_FILE} ({e}); starting fresh")
+        return {}
+
+
+def save_progress(done, chunk_index, chunk_size):
+    """Atomic write: tmp file + os.replace, so a crash never corrupts it."""
+    data = {"version": 2, "chunk_index": chunk_index,
+            "chunk_size": chunk_size,
+            "updated": datetime.now().isoformat(timespec="seconds"),
+            "done": done}
+    tmp = PROGRESS_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, PROGRESS_FILE)
+    except OSError as e:
+        log(f"WARNING: could not write {PROGRESS_FILE}: {e}")
+
+
+def locate_games_list(content):
+    start = content.find("const gamesList = [")
+    if start == -1:
+        raise ValueError("'const gamesList = [' not found in HTML")
+    depth = 0
+    end = start
+    for i, ch in enumerate(content[start:], start):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    if depth != 0:
+        raise ValueError("unterminated gamesList array")
+    return start, end
+
+
+def extract_games_list(html_file):
+    with open(html_file, "r", encoding="utf-8") as f:
+        content = f.read()
+    start, end = locate_games_list(content)
+    games_json = content[start:end].replace("const gamesList = ", "", 1)
+    games = json.loads(games_json)
+    log(f"Extracted {len(games)} games from {html_file}")
+    return games
+
+
+def update_html_with_hltb(html_file, games):
+    with open(html_file, "r", encoding="utf-8") as f:
+        content = f.read()
+    start, end = locate_games_list(content)
+    lines = [f"    {json.dumps(g, separators=(',', ':'), ensure_ascii=False)}"
+             for g in games]
+    new_list = "[\n" + ",\n".join(lines) + "\n]"
+    new_content = content[:start] + f"const gamesList = {new_list}" + content[end:]
+    tmp = html_file + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new_content)
+    os.replace(tmp, html_file)
+    log(f"HTML updated: {html_file}")
+    return True
+
+
+NA_HLTB = {"ms": "N/A", "mpe": "N/A", "comp": "N/A"}
+
+
+def process_game(http, game, done):
+    """Returns the hltb dict for one game (recorded in `done`)."""
+    title = game.get("title") or ""
+    year = game.get("year")
+    if isinstance(year, str) and year.isdigit():
+        year = int(year)
+    elif not isinstance(year, int):
+        year = None
+    existing = game.get("hltb")
+    existing_id = existing.get("hltb_id") if isinstance(existing, dict) else None
+
+    cands, queries_used = search_candidates(http, title, year)
+    result = find_match(http, title, year, cands, existing_id)
+    if result:
+        entry, html, gid, tier = result
+        hltb = build_hltb(entry, html, gid)
+        if not hltb_has_data(hltb):
+            log(f"  EMPTY game/{gid} for {title!r} ({year}) — no stats on "
+                f"the page; N/A (retried next run)")
+            done[progress_key(game)] = {"status": "error", "gid": gid,
+                                        "tier": tier}
+            return dict(NA_HLTB)
+        log(f"  OK [{tier}] {title!r} ({year}) -> game/{gid} "
+            f"{entry.get('game_name')!r} dates={regional_years(entry)}")
+        done[progress_key(game)] = {"status": "ok", "gid": gid, "tier": tier,
+                                    "hltb": hltb}
+        return hltb
+    log(f"  N/A  {title!r} ({year}) — no verified match "
+        f"(candidates: {len(cands)}, queries: {len(queries_used)})")
+    done[progress_key(game)] = {"status": "na", "gid": None, "tier": None}
+    return dict(NA_HLTB)
+
 
 def main():
-    """Основная функция воркера"""
-    print("🔧 Функция main() вызвана")
-    log_message(" Запуск HLTB Worker")
-    log_message(f" Рабочая директория: {os.getcwd()}")
-    log_message(f" Ищем файл: {GAMES_LIST_FILE}")
-    log_message(f" Настройки чанков: CHUNK_INDEX={CHUNK_INDEX}, CHUNK_SIZE={CHUNK_SIZE}")
-    
+    log("HLTB worker v2 (stdlib, JSON API) starting")
+    log(f"index={GAMES_LIST_FILE} chunk={CHUNK_INDEX} size={CHUNK_SIZE} "
+        f"delay={DELAY_MIN}-{DELAY_MAX}s progress={PROGRESS_FILE}")
+
     if not os.path.exists(GAMES_LIST_FILE):
-        log_message(f"❌ Файл {GAMES_LIST_FILE} не найден!")
-        return
-    
-    log_message(f" Файл {GAMES_LIST_FILE} найден, размер: {os.path.getsize(GAMES_LIST_FILE)} байт")
-    
-    setup_directories()
-    log_message(" Директории настроены")
-    
+        log(f"FATAL: {GAMES_LIST_FILE} not found")
+        return 1
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
     try:
-        log_message(" Начинаем извлечение списка игр...")
         all_games = extract_games_list(GAMES_LIST_FILE)
-        total_games = len(all_games)
-        log_message(f"✅ Извлечено {total_games} игр")
-        
-        games_list, start_index, end_index = get_chunk_games(all_games)
-        chunk_games_count = len(games_list)
-        
-        if chunk_games_count == 0:
-            log_message("⚠️ Нет игр для обработки в этом чанке")
-            return
-        
-        log_message(f" Обрабатываем чанк {CHUNK_INDEX}: {chunk_games_count} игр")
-        
-        log_message(" Запускаем Playwright...")
-        with sync_playwright() as p:
-            log_message(" Запускаем Chromium...")
-            browser = p.chromium.launch(headless=True)
-            log_message(" Chromium запущен")
-            
-            log_message(" Создаем контекст браузера...")
-            context = browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-                viewport={"width": 1280, "height": 800},
-                locale="en-US"
-            )
-            log_message(" Контекст создан")
-            
-            log_message(" Создаем новую страницу...")
-            page = context.new_page()
-            log_message(" Страница создана")
-            
-            log_message(" Проверяем доступность HowLongToBeat.com...")
-            try:
-                page.goto(BASE_URL, timeout=15000)
-                page.wait_for_load_state("domcontentloaded", timeout=15000)
-                
-                title = page.title()
-                log_message(f" Заголовок страницы: {title}")
-                
-                search_box = page.locator('input[type="search"], input[name="q"]')
-                if search_box.count() > 0:
-                    log_message(" Поисковая строка найдена - сайт доступен")
-                else:
-                    log_message(" Поисковая строка не найдена - возможны проблемы")
-                
-                page_content = page.content()
-                if "blocked" in page_content.lower() or "access denied" in page_content.lower():
-                    log_message("❌ ОБНАРУЖЕНА БЛОКИРОВКА IP! Сайт заблокировал доступ")
-                    progressive_delay_for_blocking()
-                    return
-                elif "cloudflare" in page_content.lower() and "checking your browser" in page_content.lower():
-                    log_message(" Cloudflare проверка браузера - ждем...")
-                    time.sleep(10)
-                    page_content = page.content()
-                    if "checking your browser" in page_content.lower():
-                        log_message("❌ Cloudflare блокирует доступ")
-                        return
-                
-                log_message(" Сайт доступен, начинаем обработку игр")
-                
-            except Exception as e:
-                log_message(f" Ошибка проверки доступности сайта: {e}")
-                log_message(" Продолжаем работу, но возможны проблемы...")
-            
-            start_time = time.time()
-            processed_count = 0
-            direct_id_count = 0
-            search_count = 0
-            
-            for i in range(0, chunk_games_count):
-                game = games_list[i]
-                game_title = game["title"]
-                game_year = game.get("year")
-                
-                global_game_number = start_index + i + 1
-                log_message(f"🎮🎮🎮 Обрабатываю {global_game_number}/{total_games}: {game_title} ({game_year})")
-                
-                existing_hltb = game.get("hltb")
-                hltb_id = None
-                
-                if existing_hltb and isinstance(existing_hltb, dict):
-                    hltb_id = existing_hltb.get("hltb_id")
-                
-                if hltb_id:
-                    log_message(f" -Найден существующий HLTB ID {hltb_id}, обновляем актуальные данные...")
-                    hltb_data = extract_data_by_hltb_id(page, hltb_id)
-                    
-                    if hltb_data:
-                        game["hltb"] = hltb_data
-                        processed_count += 1
-                        direct_id_count += 1
-                        log_message(f"✅✅✅ Данные обновлены по ID: {hltb_data}")
-                    else:
-                        log_message(f"⚠️ Не удалось извлечь по ID {hltb_id}, пробуем обычный поиск...")
-                        hltb_data = retry_game_with_blocking_handling(page, game_title, game_year, max_retries=5)
-                        
-                        if hltb_data:
-                            game["hltb"] = hltb_data
-                            processed_count += 1
-                            search_count += 1
-                            log_message(f"✅✅✅ Данные обновлены через поиск: {hltb_data}")
-                        else:
-                            error_type = determine_error_type(page, game_title)
-                            
-                            game["hltb"] = {"ms": "N/A", "mpe": "N/A", "comp": "N/A", "hltb_id": hltb_id}
-                            log_message(f"⚠️  {error_type} для: {game_title} - записано N/A (сохранен ID {hltb_id})")
-                else:
-                    log_message(f" -Ищем новые HLTB данные для '{game_title}'...")
-                    hltb_data = retry_game_with_blocking_handling(page, game_title, game_year, max_retries=5)
-                    
-                    if hltb_data:
-                        game["hltb"] = hltb_data
-                        processed_count += 1
-                        search_count += 1
-                        log_message(f"✅✅✅ Найдены новые данные: {hltb_data}")
-                    else:
-                        error_type = determine_error_type(page, game_title)
-                        
-                        game["hltb"] = {"ms": "N/A", "mpe": "N/A", "comp": "N/A"}
-                        log_message(f"⚠️  {error_type} для: {game_title} - записано N/A")
-                
-                
-                
-                if (i + 1) % 50 == 0:
-                    log_progress(i + 1, chunk_games_count, start_time)
-            
-            browser.close()
-        
-        save_results(games_list)
-        
-        log_message("🔄 Обновляем HTML файл с данными HLTB...")
-        
-        updated_all_games = all_games.copy()
-        
-        updated_count = 0
-        skipped_count = 0
-        for i, processed_game in enumerate(games_list):
-            global_index = start_index + i
-            if global_index < len(updated_all_games):
-                if "hltb" in processed_game:
-                    old_hltb = updated_all_games[global_index].get("hltb")
-                    updated_all_games[global_index]["hltb"] = processed_game["hltb"]
-                    
-                    if old_hltb:
-                        log_message(f"🔄 Игра {global_index+1} обновлена актуальными HLTB данными")
-                    else:
-                        log_message(f"➕ Игра {global_index+1} получила новые HLTB данные")
-                    
-                    updated_count += 1
-        
-        log_message(f" Обновлено {updated_count} игр, пропущено {skipped_count} игр в полном списке (позиции {start_index+1}-{start_index+len(games_list)})")
-        
-        html_updated = update_html_with_hltb(GAMES_LIST_FILE, updated_all_games)
-        if html_updated:
-            log_message("✅ HTML файл успешно обновлен")
+    except (ValueError, json.JSONDecodeError, OSError) as e:
+        log(f"FATAL: cannot parse gamesList: {e}")
+        return 1
+
+    start_index = CHUNK_INDEX * CHUNK_SIZE
+    total = len(all_games)
+    if start_index >= total:
+        log(f"Chunk {CHUNK_INDEX} is out of bounds ({total} games); nothing "
+            f"to do")
+        return 0
+    chunk = all_games[start_index:start_index + CHUNK_SIZE]
+    log(f"Chunk {CHUNK_INDEX}: games {start_index + 1}-{start_index + len(chunk)}"
+        f" of {total}")
+
+    done = load_progress()
+    http = Http()
+    aborted = False
+    t0 = time.time()
+
+    for i, game in enumerate(chunk):
+        key = progress_key(game)
+        log(f"[{start_index + i + 1}/{total}] {game.get('title')!r} "
+            f"({game.get('year')})")
+        rec = done.get(key)
+        if (rec and rec.get("status") == "ok"
+                and not hltb_has_data(rec.get("hltb"))):
+            log("  (previous record has no data — reprocessing)")
+            rec = None
+        if rec and rec.get("status") in ("ok", "na"):
+            if rec["status"] == "ok":
+                game["hltb"] = rec["hltb"]
+            else:
+                game["hltb"] = dict(NA_HLTB)
+            log("  (resumed from progress)")
+            continue
+        try:
+            game["hltb"] = process_game(http, game, done)
+        except BlockedError as e:
+            log(f"ABORT: {e} — progress kept in {PROGRESS_FILE}")
+            aborted = True
+            break
+        except Exception as e:
+            log(f"  ERROR on {game.get('title')!r}: {e} — marking for retry")
+            done[key] = {"status": "error"}
+        save_progress(done, CHUNK_INDEX, CHUNK_SIZE)
+        if (i + 1) % 25 == 0:
+            rate = (i + 1) / max(time.time() - t0, 1) * 60
+            log(f"  progress {i + 1}/{len(chunk)} ({rate:.1f} games/min)")
+
+    if aborted:
+        save_progress(done, CHUNK_INDEX, CHUNK_SIZE)
+        return 2
+
+    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+        for i, game in enumerate(chunk):
+            if i > 0:
+                f.write("\n")
+            json.dump(game, f, separators=(",", ":"), ensure_ascii=False)
+    ok = sum(1 for g in chunk if hltb_has_data(g.get("hltb")))
+    log(f"Saved {OUTPUT_FILE}: {ok}/{len(chunk)} games with HLTB data")
+
+    updated = 0
+    for i, game in enumerate(chunk):
+        gi = start_index + i
+        if gi < len(all_games) and "hltb" in game:
+            all_games[gi]["hltb"] = game["hltb"]
+            updated += 1
+    try:
+        update_html_with_hltb(GAMES_LIST_FILE, all_games)
+    except OSError as e:
+        log(f"FATAL: cannot rewrite HTML: {e}")
+        return 1
+    log(f"Done: {updated} games updated in positions "
+        f"{start_index + 1}-{start_index + len(chunk)}; "
+        f"{time.time() - t0:.0f}s elapsed")
+    return 0
+
+
+def selftest():
+    failures = []
+
+    def check(name, cond):
+        if cond:
+            print(f"  ok   {name}")
         else:
-            log_message("⚠️ Не удалось обновить HTML файл")
-        
-        successful = len([g for g in games_list if "hltb" in g])
-        log_message(f" Завершено! Обработано {successful}/{chunk_games_count} игр в чанке {CHUNK_INDEX} ({successful/chunk_games_count*100:.1f}%)")
-        log_message(f" Оптимизация: {direct_id_count} игр обработано по ID, {search_count} игр через поиск")
-        if direct_id_count > 0:
-            optimization_percent = (direct_id_count / (direct_id_count + search_count)) * 100
-            log_message(f" Экономия времени: {optimization_percent:.1f}% игр обработано без поиска")
-        
-    except Exception as e:
-        log_message(f" Критическая ошибка: {e}")
-        raise
+            print(f"  FAIL {name}")
+            failures.append(name)
+
+    print("selftest: normalization")
+    check("diacritics", normalize_title("Pokémon Red/Blue/Yellow")
+          == "pokemon red blue yellow")
+    check("ampersand", normalize_title("Sonic 3 & Knuckles")
+          == "sonic 3 and knuckles")
+    check("punctuation", normalize_title("Ultima I: The First Age!")
+          == "ultima i the first age")
+    check("roman last", roman_convert("the witcher iii wild hunt")
+          == "the witcher 3 wild hunt")
+    check("roman guard", roman_convert("where i go") == "where i go")
+    check("roman multi", roman_convert("dune ii battle") == "dune 2 battle")
+
+    print("selftest: jaro-winkler")
+    check("exact", jaro_winkler("doom", "doom") == 1.0)
+    check("prefix high", jaro_winkler(
+        "the walking dead",
+        "the walking dead a telltale games series") > 0.8)
+    check("different below tier-A threshold",
+          jaro_winkler("tetris", "Overwatch") < 0.72)
+
+    print("selftest: time formatting (old-worker parity)")
+    check("t hours", fmt_main_time(46357) == "13h")
+    check("t minutes", fmt_main_time(1115) == "18m")
+    check("t half", fmt_main_time(9 * 3600 + 30 * 60) == "9.5h")
+    check("r bucket", fmt_sec_bucket(32179) == "9h")
+    check("l bucket", fmt_sec_bucket(15858) == "4.5h")
+    check("min bucket", fmt_sec_bucket(4266118) == "1185h")
+    check("max bucket", fmt_sec_bucket(30184363) == "8384.5h")
+    check("round_time pass", round_time("59m") == "59m")
+
+    print("selftest: year parsing (search API gives plain int years)")
+    check("int year", year_from_date(2012) == 2012)
+    check("str year", year_from_date("1994") == 1994)
+    check("iso date", year_from_date("2012-04-24") == 2012)
+    check("iso zero month", year_from_date("1984-00-00") == 1984)
+    check("zero year", year_from_date("0000-00-00") is None)
+    check("zero int", year_from_date(0) is None)
+    check("none", year_from_date(None) is None)
+
+    print("selftest: year gate (regional dates)")
+    entry = {"release_world": "2012-04-24", "release_na": "2012-04-24",
+             "release_eu": "0000-00-00", "release_jp": "2013-03-21"}
+    check("any regional match", year_gate_ok(entry, 2013))
+    check("no match", not year_gate_ok(entry, 2020))
+    check("unknown site year", year_gate_ok(entry, None))
+    check("no dates", not year_gate_ok(
+        {"release_world": "0000-00-00"}, 1999))
+
+    print("selftest: tier selection (user ground-truth cases)")
+    def mk(gid, name, alias, year, score):
+        return {"item": {}, "gid": gid, "name": name, "year": year,
+                "score": score, "pop": 100}
+    cands = [mk(66845, "The Walking Dead", "The Walking Dead Arcade", 2017, 1.0),
+             mk(10250, "The Walking Dead - A Telltale Games Series", "", 2012, 0.88),
+             mk(15343, "The Walking Dead: Season 2", "", 2013, 0.93),
+             mk(10252, "The Walking Dead: 400 Days", "", 2013, 0.93)]
+    tiers = select_tiers(cands, "The Walking Dead", 2012)
+    check("TWD exact year beats spin-offs", tiers and tiers[0][0] == "A"
+          and tiers[0][1][0]["gid"] == 10250)
+    cands = [mk(2681, "Donkey Kong", "Classic NES Series: Donkey Kong", 1981, 1.0),
+             mk(2682, "Donkey Kong", "", 1994, 1.0)]
+    tiers = select_tiers(cands, "Donkey Kong", 1994)
+    check("DK year picks 2682", tiers and tiers[0][1][0]["gid"] == 2682)
+    cands = [mk(94137, "Overwatch", "", 2023, 1.0),
+             mk(31590, "Overwatch", "", 2016, 1.0)]
+    tiers = select_tiers(cands, "Overwatch", 2016)
+    check("OW year picks 31590", tiers and tiers[0][1][0]["gid"] == 31590)
+    cands = [mk(55100, "Tetris", "", 1984, 1.0),
+             mk(120370, "Tetris", "", 1988, 1.0),
+             mk(9715, "Tetris", "", 1989, 1.0)]
+    tiers = select_tiers(cands, "Tetris", 1985)
+    check("Tetris picks year-off exact match", tiers and tiers[0][0] == "A"
+          and tiers[0][1][0]["gid"] == 55100)
+    cands = [mk(1, "Some Game", "", None, 0.5), mk(2, "Some Game", "", None, 0.95)]
+    tiers = select_tiers(cands, "Some Game", None)
+    check("year unknown -> B", tiers and tiers[0][0] == "B"
+          and tiers[0][1][0]["gid"] == 2)
+
+    print("selftest: build_hltb")
+    entry = {"game_id": 2681, "game_name": "Donkey Kong",
+             "comp_main": 1115, "comp_main_count": 312,
+             "comp_main_l": 603, "comp_main_h": 15858,
+             "comp_plus": 0, "comp_plus_count": 0,
+             "comp_100": 5147, "comp_100_count": 85,
+             "comp_100_l": 2220, "comp_100_h": 28800,
+             "invested_co": 1000, "invested_co_count": 3,
+             "release_world": "1981-07-09"}
+    html = "<html>no multi player table</html>"
+    h = build_hltb(entry, html, 2681)
+    check("ms built", h.get("ms", {}).get("t") == "18m"
+          and h["ms"].get("p") == 312 and h["ms"].get("r") == "10m"
+          and h["ms"].get("l") == "4.5h")
+    check("mpe skipped (zero)", "mpe" not in h)
+    check("comp built", h.get("comp", {}).get("t") == "1.5h")
+    check("coop skipped (no table)", "coop" not in h)
+    check("id string", h.get("hltb_id") == "2681")
+    html2 = "<html>Multi-Player Co-Op Competitive</html>"
+    h2 = build_hltb(entry, html2, 2681)
+    check("coop gated by table+count", "coop" in h2)
+
+    print("selftest: empty-page guards (incident 2026-12-11)")
+    check("id-only dict has no data",
+          not hltb_has_data({"hltb_id": "31590"}))
+    check("NA shape has no data", not hltb_has_data(dict(NA_HLTB)))
+    check("real categories count as data",
+          hltb_has_data({"ms": {"t": "9h"}, "hltb_id": "1"}))
+    check("empty entry builds id-only dict",
+          build_hltb({}, "", 31590) == {"hltb_id": "31590"})
+    check("entry with stats detected",
+          entry_has_playtime_data({"comp_main": 3600}))
+    check("zero/None entry rejected",
+          not entry_has_playtime_data(
+              {"comp_main": 0, "comp_plus": None, "comp_100": 0}))
+    check("mp-only entry detected",
+          entry_has_playtime_data({"invested_mp": 60}))
+
+    print("selftest: queries")
+    qs = build_queries("Ultima / Ultima I: The First Age of Darkness")
+    check("full title first", len(qs) >= 2 and qs[0][0] == "ultima"
+          and "darkness" in qs[0])
+    check("short part query", ["ultima"] in qs)
+    qs2 = build_queries("Sonic the Hedgehog 3 (& Knuckles)")
+    check("paren stripped variant", any(
+        "knuckles" not in q for q in qs2))
+    check("query cap", len(build_queries(
+        "A / B / C / D / E / F: G H I J K L M N O")) <= 3)
+
+    print()
+    if failures:
+        print(f"SELFTEST FAILED: {len(failures)} — {failures}")
+        return 1
+    print("SELFTEST PASSED")
+    return 0
+
 
 if __name__ == "__main__":
-    print(" Запускаем main()...")
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
     try:
-        main()
-        print("✅ main() завершен успешно")
+        sys.exit(main())
     except Exception as e:
-        print(f" Критическая ошибка в main(): {e}")
         import traceback
         traceback.print_exc()
-        raise
+        log(f"CRITICAL: {e}")
+        sys.exit(1)
