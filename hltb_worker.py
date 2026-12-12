@@ -19,8 +19,11 @@ PROGRESS_FILE = os.environ.get("HLTB_PROGRESS_FILE", "progress.json")
 CHUNK_INDEX = int(os.environ.get("CHUNK_INDEX", "0"))
 CHUNK_SIZE = int(os.environ.get("CHUNK_SIZE", "350"))
 DEBUG = os.environ.get("HLTB_DEBUG", "").lower() in ("1", "true", "yes")
-DELAY_MIN = float(os.environ.get("HLTB_DELAY_MIN", "1.0"))
-DELAY_MAX = float(os.environ.get("HLTB_DELAY_MAX", "2.0"))
+DELAY_MIN = float(os.environ.get("HLTB_DELAY_MIN", "5.0"))
+DELAY_MAX = float(os.environ.get("HLTB_DELAY_MAX", "9.0"))
+PAUSE_PROB = float(os.environ.get("HLTB_PAUSE_PROB", "0.15"))
+PAUSE_MIN = float(os.environ.get("HLTB_PAUSE_MIN", "12.0"))
+PAUSE_MAX = float(os.environ.get("HLTB_PAUSE_MAX", "30.0"))
 UA = os.environ.get(
     "HLTB_UA",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -55,6 +58,8 @@ class Http:
     def __init__(self):
         self.token = None
         self.consecutive_403 = 0
+        self.search_403 = 0
+        self.search_blocked = False
 
     def _base_headers(self):
         return {"User-Agent": UA, "Accept-Language": "en-US",
@@ -63,14 +68,25 @@ class Http:
     def _open(self, url, data=None, headers=None, method=None):
         req = urllib.request.Request(url, data=data, headers=headers,
                                      method=method)
-        with urllib.request.urlopen(req, timeout=30) as r:
-            body = r.read()
-            if r.headers.get("Content-Encoding") == "gzip":
-                body = gzip.decompress(body)
-            return r.status, body.decode("utf-8", "replace")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                body = r.read()
+                if r.headers.get("Content-Encoding") == "gzip":
+                    body = gzip.decompress(body)
+                return r.status, body.decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read().decode("utf-8", "replace")
+            except Exception:
+                body = ""
+            return e.code, body
 
     def _throttle(self):
         time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
+        if random.random() < PAUSE_PROB:
+            pause = random.uniform(PAUSE_MIN, PAUSE_MAX)
+            debug(f"human-like pause {pause:.0f}s")
+            time.sleep(pause)
 
     def get(self, url, referer=None):
         """GET an HTML/JSON page. Returns body text. Retries with backoff."""
@@ -129,6 +145,8 @@ class Http:
 
     def search(self, terms, page=1):
         """POST /api/search/site -> list of result items (or [] on failure)."""
+        if self.search_blocked:
+            return []
         if not self.token:
             self.init_token()
         if not self.token:
@@ -169,14 +187,20 @@ class Http:
                     data=json.dumps(payload).encode("utf-8"),
                     headers=headers, method="POST")
                 if status == 200:
-                    self.consecutive_403 = 0
+                    self.search_403 = 0
                     data = json.loads(body)
                     return data.get("data", []) or []
                 if status in (401, 403):
                     if status == 403:
-                        self.consecutive_403 += 1
-                        if self.consecutive_403 >= MAX_CONSECUTIVE_403:
-                            raise BlockedError("search API 403 storm")
+                        self.search_403 += 1
+                        if self.search_403 >= MAX_CONSECUTIVE_403:
+                            self.search_blocked = True
+                            log(f"  search API BLOCKED: {self.search_403} "
+                                f"consecutive 403s — degrading the rest of "
+                                f"the chunk to tier D (game pages)")
+                            return []
+                    else:
+                        self.search_403 = 0
                     log(f"  search {status}; refreshing token")
                     self.token = None
                     self.init_token()
@@ -731,9 +755,15 @@ def search_candidates(http, site_title, site_year):
     """Run the query variants; merge unique candidates by game_id.
     Stops early once a strong tier-A candidate exists.
     Returns (cands list, queries used)."""
+    if http.search_blocked:
+        debug("search API blocked — skipping queries (tier D only)")
+        return [], []
     cands = {}
     queries_used = []
     for qi, terms in enumerate(build_queries(site_title)):
+        if http.search_blocked:
+            debug("search API blocked mid-query — stopping queries")
+            break
         items = http.search(terms, page=1)
         queries_used.append(terms)
         debug(f"query {terms} -> {len(items)} items")
@@ -869,16 +899,25 @@ def process_game(http, game, done):
         done[progress_key(game)] = {"status": "ok", "gid": gid, "tier": tier,
                                     "hltb": hltb}
         return hltb
+    blocked = http.search_blocked
+    note = " (search BLOCKED — retry next run)" if blocked else ""
     log(f"  N/A  {title!r} ({year}) — no verified match "
-        f"(candidates: {len(cands)}, queries: {len(queries_used)})")
-    done[progress_key(game)] = {"status": "na", "gid": None, "tier": None}
+        f"(candidates: {len(cands)}, queries: {len(queries_used)}){note}")
+    if blocked:
+        done[progress_key(game)] = {"status": "error", "gid": None,
+                                    "tier": None}
+    else:
+        done[progress_key(game)] = {"status": "na", "gid": None,
+                                    "tier": None}
     return dict(NA_HLTB)
 
 
 def main():
     log("HLTB worker v2 (stdlib, JSON API) starting")
     log(f"index={GAMES_LIST_FILE} chunk={CHUNK_INDEX} size={CHUNK_SIZE} "
-        f"delay={DELAY_MIN}-{DELAY_MAX}s progress={PROGRESS_FILE}")
+        f"delay={DELAY_MIN}-{DELAY_MAX}s "
+        f"pause={PAUSE_PROB:.0%} chance {PAUSE_MIN:.0f}-{PAUSE_MAX:.0f}s "
+        f"progress={PROGRESS_FILE}")
 
     if not os.path.exists(GAMES_LIST_FILE):
         log(f"FATAL: {GAMES_LIST_FILE} not found")
@@ -939,6 +978,14 @@ def main():
     if aborted:
         save_progress(done, CHUNK_INDEX, CHUNK_SIZE)
         return 2
+
+    if http.search_blocked:
+        retryable = sum(1 for g in chunk
+                        if done.get(progress_key(g), {}).get("status")
+                        == "error")
+        log(f"NOTE: search API was blocked this run — {retryable} game(s) "
+            f"in this chunk marked 'error' for retry on the next run; the "
+            f"rest were rescued via tier D (game pages)")
 
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
         for i, game in enumerate(chunk):
@@ -1101,6 +1148,90 @@ def selftest():
         "knuckles" not in q for q in qs2))
     check("query cap", len(build_queries(
         "A / B / C / D / E / F: G H I J K L M N O")) <= 3)
+
+    print("selftest: 403 degradation (incident 2026-12-11)")
+    check("delay defaults locked 5-9s", DELAY_MIN == 5.0 and DELAY_MAX == 9.0)
+    check("pause window sane", 0.0 <= PAUSE_PROB <= 1.0
+          and 0 < PAUSE_MIN <= PAUSE_MAX)
+    h = Http()
+    check("fresh: no block", not h.search_blocked and h.search_403 == 0)
+    h._throttle = lambda: None
+    def stub_init_ok():
+        h.token = "tok"
+        return "tok"
+    h.init_token = stub_init_ok
+    opens = {"n": 0}
+    def stub_open_403(url, data=None, headers=None, method=None):
+        opens["n"] += 1
+        return 403, ""
+    h._open = stub_open_403
+    for _ in range(3):
+        h.search(["doom"])
+    check("403 storm -> degraded, not aborted", h.search_blocked)
+    check("storm capped at MAX_CONSECUTIVE_403 requests",
+          opens["n"] == MAX_CONSECUTIVE_403)
+    check("blocked search is a no-op", h.search(["doom"]) == []
+          and opens["n"] == MAX_CONSECUTIVE_403)
+    h2 = Http()
+    h2._throttle = lambda: None
+    def stub_init2():
+        h2.token = "tok"
+        return "tok"
+    h2.init_token = stub_init2
+    seq = {"n": 0}
+    def stub_open_mix(url, data=None, headers=None, method=None):
+        seq["n"] += 1
+        if seq["n"] <= 2:
+            return 403, ""
+        return 200, json.dumps({"data": []})
+    h2._open = stub_open_mix
+    h2.search(["doom"])
+    r = h2.search(["doom"])
+    check("200 after 403s resets counter",
+          r == [] and not h2.search_blocked and h2.search_403 == 0)
+    gb = {"title": "Obscure Game", "year": 2001}
+    hb = Http()
+    hb._throttle = lambda: None
+    hb.search_blocked = True
+    done_b = {}
+    rb = process_game(hb, gb, done_b)
+    check("blocked no-id -> N/A shape", rb == dict(NA_HLTB))
+    check("blocked no-id -> error (retryable)",
+          done_b.get(progress_key(gb), {}).get("status") == "error")
+    hn = Http()
+    hn._throttle = lambda: None
+    def stub_init3():
+        hn.token = "tok"
+        return "tok"
+    hn.init_token = stub_init3
+    hn._open = lambda url, data=None, headers=None, method=None: (
+        200, json.dumps({"data": []}))
+    done_n = {}
+    gn = {"title": "Obscure Game", "year": 2001}
+    rn = process_game(hn, gn, done_n)
+    check("clean no-match -> na (permanent)",
+          rn == dict(NA_HLTB)
+          and done_n.get(progress_key(gn), {}).get("status") == "na")
+    hd = Http()
+    hd._throttle = lambda: None
+    hd.search_blocked = True
+    entry_d = {"game_id": 999, "game_name": "Doom II",
+               "release_world": "1994-09-30", "comp_main": 3600}
+    saved_fetch = globals()["fetch_game_page"]
+    try:
+        globals()["fetch_game_page"] = lambda http, gid: (
+            dict(entry_d), "<html>x</html>")
+        res = find_match(hd, "Doom II", 1994, [], existing_id="999")
+        check("tier D verifies matching id",
+              res is not None and res[2] == 999 and res[3] == "D")
+        bad = find_match(hd, "Tetris", 1985, [], existing_id="999")
+        check("tier D rejects wrong id", bad is None)
+        globals()["fetch_game_page"] = lambda http, gid: (
+            {"game_id": 1, "game_name": "Doom II"}, "<html>x</html>")
+        empty = find_match(hd, "Doom II", None, [], existing_id="1")
+        check("tier D rejects empty page", empty is None)
+    finally:
+        globals()["fetch_game_page"] = saved_fetch
 
     print()
     if failures:
