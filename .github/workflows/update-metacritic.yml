@@ -98,3 +98,415 @@ jobs:
             echo "Pushed fallback branch: $BRANCH. Please review and merge manually."
             exit 0
           fi
+          git add meta_data/metacritic_ratings.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update metacritic_ratings.json (chunk 0, post-merge)"
+          fi
+          set +e
+          git push origin HEAD:main
+          PUSH_RC=$?
+          set -e
+          if [ $PUSH_RC -eq 0 ]; then
+            echo "Pushed results to main"
+            exit 0
+          else
+            echo "Push to main failed (RC=$PUSH_RC). Creating fallback branch and pushing there."
+            BRANCH="metacritic-worker-fallback-$(date -u +%Y%m%d%H%M%S)"
+            git checkout -b "$BRANCH"
+            git push origin "$BRANCH"
+            echo "Pushed fallback branch: $BRANCH. Please merge manually."
+            exit 0
+          fi
+  run-metacritic-chunk-1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    concurrency:
+      group: metacritic-chunk-${{ github.run_id }}-1
+      cancel-in-progress: false
+    needs: run-metacritic-chunk-0
+    env:
+      CHUNK_INDEX: "1"
+    steps:
+      - name: Checkout (with token for push)
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: true
+          fetch-depth: 0
+      - name: Pull latest changes from previous chunk
+        run: |
+          git config user.name "Metacritic Worker"
+          git config user.email "metacritic-worker@users.noreply.github.com"
+          git pull origin main
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4
+      - name: "Run Metacritic collector (Chunk 1)"
+        run: |
+          echo "Starting metacritic_collector.py (CHUNK_INDEX=$CHUNK_INDEX, NUM_CHUNKS=$NUM_CHUNKS, TIME_BUDGET_MINUTES=$TIME_BUDGET_MINUTES, MAX_REQUESTS_PER_RUN=$MAX_REQUESTS_PER_RUN)"
+          python metacritic_collector.py
+        continue-on-error: true
+      - name: Display metacritic_collector.log if exists
+        run: |
+          if [ -f metacritic_collector.log ]; then
+            echo "=== metacritic_collector.log ==="
+            cat metacritic_collector.log
+          else
+            echo "metacritic_collector.log not found"
+          fi
+      - name: Upload collector log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: metacritic-collector-log-chunk-1
+          path: metacritic_collector.log
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Commit & push results (Chunk 1)
+        if: always()
+        env:
+          GIT_AUTHOR_NAME: "Metacritic Worker"
+          GIT_AUTHOR_EMAIL: "metacritic-worker@users.noreply.github.com"
+        run: |
+          set -euo pipefail
+          echo "Preparing to commit results for chunk 1..."
+          git config user.name "$GIT_AUTHOR_NAME"
+          git config user.email "$GIT_AUTHOR_EMAIL"
+          git checkout main
+          if [ ! -f meta_data/metacritic_ratings.json ]; then
+            echo "No meta_data/metacritic_ratings.json to commit. Exiting."
+            exit 0
+          fi
+          git add meta_data/metacritic_ratings.json
+          if git diff --cached --quiet; then
+            echo "No changes staged for commit"
+          else
+            git commit -m "Update metacritic_ratings.json (chunk 1)"
+          fi
+          git fetch origin main
+          set +e
+          git merge --no-edit -s recursive -X ours origin/main
+          MERGE_RC=$?
+          set -e
+          if [ $MERGE_RC -ne 0 ]; then
+            echo "Merge returned non-zero rc=$MERGE_RC. Will create fallback branch to avoid overwriting remote unexpectedly."
+            BRANCH="metacritic-worker-fallback-$(date -u +%Y%m%d%H%M%S)"
+            git checkout -b "$BRANCH"
+            git push origin "$BRANCH"
+            echo "Pushed fallback branch: $BRANCH. Please review and merge manually."
+            exit 0
+          fi
+          git add meta_data/metacritic_ratings.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update metacritic_ratings.json (chunk 1, post-merge)"
+          fi
+          set +e
+          git push origin HEAD:main
+          PUSH_RC=$?
+          set -e
+          if [ $PUSH_RC -eq 0 ]; then
+            echo "Pushed results to main"
+            exit 0
+          else
+            echo "Push to main failed (RC=$PUSH_RC). Creating fallback branch and pushing there."
+            BRANCH="metacritic-worker-fallback-$(date -u +%Y%m%d%H%M%S)"
+            git checkout -b "$BRANCH"
+            git push origin "$BRANCH"
+            echo "Pushed fallback branch: $BRANCH. Please merge manually."
+            exit 0
+          fi
+  run-metacritic-chunk-2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    concurrency:
+      group: metacritic-chunk-${{ github.run_id }}-2
+      cancel-in-progress: false
+    needs: run-metacritic-chunk-1
+    env:
+      CHUNK_INDEX: "2"
+    steps:
+      - name: Checkout (with token for push)
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: true
+          fetch-depth: 0
+      - name: Pull latest changes from previous chunk
+        run: |
+          git config user.name "Metacritic Worker"
+          git config user.email "metacritic-worker@users.noreply.github.com"
+          git pull origin main
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4
+      - name: "Run Metacritic collector (Chunk 2)"
+        run: |
+          echo "Starting metacritic_collector.py (CHUNK_INDEX=$CHUNK_INDEX, NUM_CHUNKS=$NUM_CHUNKS, TIME_BUDGET_MINUTES=$TIME_BUDGET_MINUTES, MAX_REQUESTS_PER_RUN=$MAX_REQUESTS_PER_RUN)"
+          python metacritic_collector.py
+        continue-on-error: true
+      - name: Display metacritic_collector.log if exists
+        run: |
+          if [ -f metacritic_collector.log ]; then
+            echo "=== metacritic_collector.log ==="
+            cat metacritic_collector.log
+          else
+            echo "metacritic_collector.log not found"
+          fi
+      - name: Upload collector log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: metacritic-collector-log-chunk-2
+          path: metacritic_collector.log
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Commit & push results (Chunk 2)
+        if: always()
+        env:
+          GIT_AUTHOR_NAME: "Metacritic Worker"
+          GIT_AUTHOR_EMAIL: "metacritic-worker@users.noreply.github.com"
+        run: |
+          set -euo pipefail
+          echo "Preparing to commit results for chunk 2..."
+          git config user.name "$GIT_AUTHOR_NAME"
+          git config user.email "$GIT_AUTHOR_EMAIL"
+          git checkout main
+          if [ ! -f meta_data/metacritic_ratings.json ]; then
+            echo "No meta_data/metacritic_ratings.json to commit. Exiting."
+            exit 0
+          fi
+          git add meta_data/metacritic_ratings.json
+          if git diff --cached --quiet; then
+            echo "No changes staged for commit"
+          else
+            git commit -m "Update metacritic_ratings.json (chunk 2)"
+          fi
+          git fetch origin main
+          set +e
+          git merge --no-edit -s recursive -X ours origin/main
+          MERGE_RC=$?
+          set -e
+          if [ $MERGE_RC -ne 0 ]; then
+            echo "Merge returned non-zero rc=$MERGE_RC. Will create fallback branch to avoid overwriting remote unexpectedly."
+            BRANCH="metacritic-worker-fallback-$(date -u +%Y%m%d%H%M%S)"
+            git checkout -b "$BRANCH"
+            git push origin "$BRANCH"
+            echo "Pushed fallback branch: $BRANCH. Please review and merge manually."
+            exit 0
+          fi
+          git add meta_data/metacritic_ratings.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update metacritic_ratings.json (chunk 2, post-merge)"
+          fi
+          set +e
+          git push origin HEAD:main
+          PUSH_RC=$?
+          set -e
+          if [ $PUSH_RC -eq 0 ]; then
+            echo "Pushed results to main"
+            exit 0
+          else
+            echo "Push to main failed (RC=$PUSH_RC). Creating fallback branch and pushing there."
+            BRANCH="metacritic-worker-fallback-$(date -u +%Y%m%d%H%M%S)"
+            git checkout -b "$BRANCH"
+            git push origin "$BRANCH"
+            echo "Pushed fallback branch: $BRANCH. Please merge manually."
+            exit 0
+          fi
+  run-metacritic-chunk-3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    concurrency:
+      group: metacritic-chunk-${{ github.run_id }}-3
+      cancel-in-progress: false
+    needs: run-metacritic-chunk-2
+    env:
+      CHUNK_INDEX: "3"
+    steps:
+      - name: Checkout (with token for push)
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: true
+          fetch-depth: 0
+      - name: Pull latest changes from previous chunk
+        run: |
+          git config user.name "Metacritic Worker"
+          git config user.email "metacritic-worker@users.noreply.github.com"
+          git pull origin main
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4
+      - name: "Run Metacritic collector (Chunk 3)"
+        run: |
+          echo "Starting metacritic_collector.py (CHUNK_INDEX=$CHUNK_INDEX, NUM_CHUNKS=$NUM_CHUNKS, TIME_BUDGET_MINUTES=$TIME_BUDGET_MINUTES, MAX_REQUESTS_PER_RUN=$MAX_REQUESTS_PER_RUN)"
+          python metacritic_collector.py
+        continue-on-error: true
+      - name: Display metacritic_collector.log if exists
+        run: |
+          if [ -f metacritic_collector.log ]; then
+            echo "=== metacritic_collector.log ==="
+            cat metacritic_collector.log
+          else
+            echo "metacritic_collector.log not found"
+          fi
+      - name: Upload collector log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: metacritic-collector-log-chunk-3
+          path: metacritic_collector.log
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Commit & push results (Chunk 3)
+        if: always()
+        env:
+          GIT_AUTHOR_NAME: "Metacritic Worker"
+          GIT_AUTHOR_EMAIL: "metacritic-worker@users.noreply.github.com"
+        run: |
+          set -euo pipefail
+          echo "Preparing to commit results for chunk 3..."
+          git config user.name "$GIT_AUTHOR_NAME"
+          git config user.email "$GIT_AUTHOR_EMAIL"
+          git checkout main
+          if [ ! -f meta_data/metacritic_ratings.json ]; then
+            echo "No meta_data/metacritic_ratings.json to commit. Exiting."
+            exit 0
+          fi
+          git add meta_data/metacritic_ratings.json
+          if git diff --cached --quiet; then
+            echo "No changes staged for commit"
+          else
+            git commit -m "Update metacritic_ratings.json (chunk 3)"
+          fi
+          git fetch origin main
+          set +e
+          git merge --no-edit -s recursive -X ours origin/main
+          MERGE_RC=$?
+          set -e
+          if [ $MERGE_RC -ne 0 ]; then
+            echo "Merge returned non-zero rc=$MERGE_RC. Will create fallback branch to avoid overwriting remote unexpectedly."
+            BRANCH="metacritic-worker-fallback-$(date -u +%Y%m%d%H%M%S)"
+            git checkout -b "$BRANCH"
+            git push origin "$BRANCH"
+            echo "Pushed fallback branch: $BRANCH. Please review and merge manually."
+            exit 0
+          fi
+          git add meta_data/metacritic_ratings.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update metacritic_ratings.json (chunk 3, post-merge)"
+          fi
+          set +e
+          git push origin HEAD:main
+          PUSH_RC=$?
+          set -e
+          if [ $PUSH_RC -eq 0 ]; then
+            echo "Pushed results to main"
+            exit 0
+          else
+            echo "Push to main failed (RC=$PUSH_RC). Creating fallback branch and pushing there."
+            BRANCH="metacritic-worker-fallback-$(date -u +%Y%m%d%H%M%S)"
+            git checkout -b "$BRANCH"
+            git push origin "$BRANCH"
+            echo "Pushed fallback branch: $BRANCH. Please merge manually."
+            exit 0
+          fi
+  update-games-with-metacritic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: run-metacritic-chunk-3
+    steps:
+      - name: Checkout (with token for push)
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: true
+          fetch-depth: 0
+      - name: Pull latest changes
+        run: |
+          git config user.name "Metacritic Worker"
+          git config user.email "metacritic-worker@users.noreply.github.com"
+          git pull origin main
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Update games with Metacritic data
+        run: python update_games_with_metacritic.py
+        continue-on-error: true
+      - name: Display update_games_with_metacritic.log if exists
+        run: |
+          if [ -f update_games_with_metacritic.log ]; then
+            echo "=== update_games_with_metacritic.log ==="
+            cat update_games_with_metacritic.log
+          else
+            echo "update_games_with_metacritic.log not found"
+          fi
+      - name: Upload updater log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: metacritic-updater-log
+          path: update_games_with_metacritic.log
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Commit & push results
+        if: always()
+        env:
+          GIT_AUTHOR_NAME: "Metacritic Worker"
+          GIT_AUTHOR_EMAIL: "metacritic-worker@users.noreply.github.com"
+        run: |
+          set -euo pipefail
+          echo "Preparing to commit updated games files..."
+          git config user.name "$GIT_AUTHOR_NAME"
+          git config user.email "$GIT_AUTHOR_EMAIL"
+          git checkout main
+          git add data/games_*.json
+          if git diff --cached --quiet; then
+            echo "No changes staged for commit"
+            exit 0
+          fi
+          git commit -m "Update games with Metacritic ratings"
+          git fetch origin main
+          set +e
+          git merge --no-edit -s recursive -X ours origin/main
+          MERGE_RC=$?
+          set -e
+          if [ $MERGE_RC -ne 0 ]; then
+            echo "Merge returned non-zero rc=$MERGE_RC. Will create fallback branch to avoid overwriting remote unexpectedly."
+            BRANCH="metacritic-worker-fallback-$(date -u +%Y%m%d%H%M%S)"
+            git checkout -b "$BRANCH"
+            git push origin "$BRANCH"
+            echo "Pushed fallback branch: $BRANCH. Please review and merge manually."
+            exit 0
+          fi
+          git add data/games_*.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update games with Metacritic ratings (post-merge)"
+          fi
+          set +e
+          git push origin HEAD:main
+          PUSH_RC=$?
+          set -e
+          if [ $PUSH_RC -eq 0 ]; then
+            echo "Pushed results to main"
+            exit 0
+          else
+            echo "Push to main failed (RC=$PUSH_RC). Creating fallback branch and pushing there."
+            BRANCH="metacritic-worker-fallback-$(date -u +%Y%m%d%H%M%S)"
+            git checkout -b "$BRANCH"
+            git push origin "$BRANCH"
+            echo "Pushed fallback branch: $BRANCH. Please merge manually."
+            exit 0
+          fi
