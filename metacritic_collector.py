@@ -27,6 +27,63 @@ logging.basicConfig(
     ]
 )
 
+def get_env_config():
+    """Reads run configuration from environment variables (GitHub Actions chunking).
+
+    Returns (chunk_index, num_chunks, budget_minutes, max_requests_per_run, top_limit).
+    chunk_index is None when chunking is not requested (local full-list run).
+    top_limit is 0 when no limit is requested (process the whole list).
+    Invalid values fall back to safe defaults with a warning.
+    """
+    chunk_index = None
+    num_chunks = 1
+    raw_index = (os.environ.get('CHUNK_INDEX') or '').strip()
+    raw_chunks = (os.environ.get('NUM_CHUNKS') or '').strip()
+    if raw_index and raw_chunks:
+        try:
+            chunk_index = int(raw_index)
+            num_chunks = int(raw_chunks)
+        except ValueError:
+            logging.warning(f"CHUNK_INDEX/NUM_CHUNKS заданы не числами ({raw_index!r}/{raw_chunks!r}); работаем без чанков")
+            chunk_index = None
+            num_chunks = 1
+    if chunk_index is not None:
+        if num_chunks < 1:
+            num_chunks = 1
+        if not (0 <= chunk_index < num_chunks):
+            logging.error(f"CHUNK_INDEX={chunk_index} вне диапазона 0..{num_chunks - 1}; работаем без чанков")
+            chunk_index = None
+            num_chunks = 1
+
+    budget_minutes = 0.0
+    raw_budget = (os.environ.get('TIME_BUDGET_MINUTES') or '').strip()
+    if raw_budget:
+        try:
+            budget_minutes = max(0.0, float(raw_budget))
+        except ValueError:
+            logging.warning(f"TIME_BUDGET_MINUTES задан не числом ({raw_budget!r}); бюджет отключён")
+            budget_minutes = 0.0
+
+    max_requests = MAX_REQUESTS_PER_RUN
+    raw_requests = (os.environ.get('MAX_REQUESTS_PER_RUN') or '').strip()
+    if raw_requests:
+        try:
+            max_requests = int(raw_requests)
+        except ValueError:
+            logging.warning(f"MAX_REQUESTS_PER_RUN задан не числом ({raw_requests!r}); использую {MAX_REQUESTS_PER_RUN}")
+
+    # Design: only the top-rated slice of the games list needs Metacritic data
+    # (the long tail exists for the "add any game" feature). 0/empty = no limit.
+    top_limit = 0
+    raw_top = (os.environ.get('TOP_GAMES_LIMIT') or '').strip()
+    if raw_top:
+        try:
+            top_limit = max(0, int(raw_top))
+        except ValueError:
+            logging.warning(f"TOP_GAMES_LIMIT задан не числом ({raw_top!r}); ограничение игнорирую")
+            top_limit = 0
+    return chunk_index, num_chunks, budget_minutes, max_requests, top_limit
+
 def load_metacritic_data():
     """Загружает существующие данные Metacritic из файла."""
     if os.path.exists(METACRITIC_DATA_FILE):
@@ -64,7 +121,11 @@ def save_metacritic_data(data):
 def load_all_games():
     """Загружает все игры из файлов games_*.json."""
     all_games = []
-    game_files = sorted(glob.glob('data/games_*.json'))
+    # Natural (numeric) order: games_2.json must precede games_10.json
+    def file_order(path):
+        m = re.search(r'games_(\d+)\.json$', path)
+        return int(m.group(1)) if m else 0
+    game_files = sorted(glob.glob('data/games_*.json'), key=file_order)
 
     if not game_files:
         logging.error("Ошибка: файлы с играми не найдены в директории data!")
@@ -901,7 +962,8 @@ def update_metacritic_data(reset_index=False):
     # Если указан флаг reset_index, сбрасываем индекс
     if reset_index:
         metacritic_data['last_processed_index'] = 0
-        logging.info("Сбрасываем индекс последней обработанной игры на 0 (начинаем сначала)")
+        metacritic_data['chunk_progress'] = {}
+        logging.info("Сбрасываем индекс последней обработанной игры на 0 и чанк-прогресс (начинаем сначала)")
 
     if metacritic_data['games']:
         games_with_metascore = 0
@@ -942,23 +1004,69 @@ def update_metacritic_data(reset_index=False):
 
     all_games = load_all_games()
     total_games = len(all_games)
+
+    # --- Run mode: chunked (GitHub Actions) or full list (local run) ---
+    chunk_index, num_chunks, budget_minutes, max_requests_per_run, top_limit = get_env_config()
+
+    if top_limit > 0 and total_games > top_limit:
+        # The list is sorted by rating: limiting by position keeps the best games.
+        logging.info(f"Ограничение TOP_GAMES_LIMIT={top_limit}: работаем только с топ-{top_limit} игр (в списке {total_games})")
+        all_games = all_games[:top_limit]
+        total_games = top_limit
+
     processed_games = 0
     updated_games = 0
     skipped_games = 0
     error_games = 0
     requests_count = 0
-    last_processed_index = metacritic_data.get('last_processed_index', 0)
 
-    if last_processed_index > 0 and last_processed_index < total_games:
-        logging.info(f"Продолжаем обновление данных Metacritic с индекса {last_processed_index} (всего игр: {total_games})")
+    budget_active = budget_minutes > 0
+    run_start = time.monotonic()
+
+    if chunk_index is not None:
+        chunk_size = -(-total_games // num_chunks)  # ceil division
+        slice_start = chunk_index * chunk_size
+        slice_end = min(slice_start + chunk_size, total_games)
+        progress = metacritic_data.setdefault('chunk_progress', {})
+        progress_key = str(chunk_index)
+        if metacritic_data.get('full_cycle_complete'):
+            # New pass: the cursor restarts at the slice start; the freshness
+            # skip logic below makes the re-scan cheap (no network for fresh data).
+            range_start = slice_start
+            logging.info(f"Полный цикл уже собран — начинаем новый проход чанка {chunk_index}: игры {range_start}..{slice_end - 1} (всего игр: {total_games})")
+        else:
+            range_start = int(progress.get(progress_key, slice_start))
+            range_start = max(slice_start, min(range_start, slice_end))
+            if range_start > slice_start:
+                logging.info(f"Продолжаем чанк {chunk_index} с сохранённой позиции {range_start} (диапазон {slice_start}..{slice_end - 1}, всего игр: {total_games})")
+            else:
+                logging.info(f"Чанк {chunk_index}/{num_chunks}: обрабатываем игры {range_start}..{slice_end - 1} (всего игр: {total_games})")
     else:
-        last_processed_index = 0
-        logging.info(f"Начинаем обновление данных Metacritic для {total_games} игр...")
+        progress = None
+        progress_key = None
+        slice_end = total_games
+        last_processed_index = metacritic_data.get('last_processed_index', 0)
+        if last_processed_index > 0 and last_processed_index < total_games:
+            logging.info(f"Продолжаем обновление данных Metacritic с индекса {last_processed_index} (всего игр: {total_games})")
+        else:
+            last_processed_index = 0
+            logging.info(f"Начинаем обновление данных Metacritic для {total_games} игр...")
+        range_start = last_processed_index
+
+    logging.info(f"Лимит запросов на запуск: {max_requests_per_run}")
+    if budget_active:
+        logging.info(f"Временной бюджет запуска: {budget_minutes:g} мин (при остановке позиция сохраняется)")
 
     # all_games.sort(key=lambda g: g.get('id', 0))
     # Обрабатываем игры в том порядке, в котором они находятся в файлах
 
-    for i, game in enumerate(all_games[last_processed_index:], start=last_processed_index):
+    for game_index, game in enumerate(all_games[range_start:slice_end], start=range_start):
+        # Time-budget guard: stop before processing game i; the resume
+        # position is saved on exit, so the next run continues from here.
+        if budget_active and (time.monotonic() - run_start) >= budget_minutes * 60:
+            logging.warning(f"Временной бюджет ({budget_minutes:g} мин) исчерпан. Останавливаюсь; позиция сохранится для следующего запуска.")
+            break
+
         game_id = str(game.get('id'))
         game_name = game.get('name')
 
@@ -1106,8 +1214,8 @@ def update_metacritic_data(reset_index=False):
                     logging.warning(f"Не удалось распарсить дату обновления для игры {game_name}: {e}")
                     pass
 
-        if requests_count >= MAX_REQUESTS_PER_RUN:
-            logging.warning(f"Достигнуто максимальное количество запросов ({MAX_REQUESTS_PER_RUN}). Прерываем обновление.")
+        if requests_count >= max_requests_per_run:
+            logging.warning(f"Достигнуто максимальное количество запросов ({max_requests_per_run}). Прерываем обновление.")
             break
 
         logging.info(f"Получаем данные Metacritic для игры: {game_name} (ID: {game_id})")
@@ -1301,7 +1409,14 @@ def update_metacritic_data(reset_index=False):
         if processed_games % 10 == 0:
             metacritic_data['last_updated'] = datetime.now().isoformat()
             metacritic_data['total_games'] = len(metacritic_data['games'])
-            metacritic_data['last_processed_index'] = i
+            # Save the position of the NEXT game to process (game_index + 1), so a
+            # resume never re-processes the game that was just saved.
+            # game_index, NOT `i`: the platform-priority block rebinds `i`,
+            # which silently corrupted the saved position (pre-existing bug).
+            if progress is not None:
+                progress[progress_key] = game_index + 1
+            else:
+                metacritic_data['last_processed_index'] = game_index + 1
             save_metacritic_data(metacritic_data)
 
             games_with_metascore = 0
@@ -1349,23 +1464,47 @@ def update_metacritic_data(reset_index=False):
     metacritic_data['last_updated'] = datetime.now().isoformat()
     metacritic_data['total_games'] = len(metacritic_data['games'])
 
-    # Проверяем, завершен ли полный цикл сбора данных
-    if last_processed_index + processed_games >= total_games:
-        logging.info(f"Завершен полный цикл сбора данных. Можно начинать проверку на старые/не старые игры.")
-        # Добавляем флаг, что завершен полный цикл сбора данных
-        metacritic_data['full_cycle_complete'] = True
-    elif not metacritic_data.get('full_cycle_complete', False):
-        logging.info(f"Полный цикл сбора данных еще не завершен: обработано {last_processed_index + processed_games}/{total_games} игр. Продолжаем сбор данных.")
-        # Не меняем флаг, если он уже установлен в True
-        if 'full_cycle_complete' not in metacritic_data:
-            metacritic_data['full_cycle_complete'] = False
+    final_pos = range_start + processed_games
 
-    if processed_games >= total_games or requests_count >= MAX_REQUESTS_PER_RUN:
-        metacritic_data['last_processed_index'] = 0
-        logging.info("Обработка завершена или достигнут лимит запросов. Сбрасываем индекс для следующего запуска.")
+    if progress is not None:
+        # Chunked mode: save this chunk's cursor. Stopping on budget/limit must
+        # NOT reset it — the next run continues from the saved position.
+        progress[progress_key] = final_pos
+        logging.info(f"Итог чанка {chunk_index}: обработано {processed_games}, пропущено {skipped_games}, обновлено {updated_games}, ошибок {error_games}, запросов {requests_count}; позиция {final_pos}.")
+        # Full cycle = every chunk cursor reached the end of its slice.
+        all_done = True
+        chunk_size_now = -(-total_games // num_chunks) if total_games > 0 else 0
+        for c in range(num_chunks):
+            c_start = c * chunk_size_now
+            c_end = min(c_start + chunk_size_now, total_games)
+            if int(progress.get(str(c), c_start)) < c_end:
+                all_done = False
+                break
+        if all_done:
+            logging.info("Все чанки завершили свои диапазоны — полный цикл сбора данных завершён.")
+            metacritic_data['full_cycle_complete'] = True
+        else:
+            logging.info("Полный цикл сбора данных еще не завершён (не все чанки дошли до конца своих диапазонов).")
     else:
-        metacritic_data['last_processed_index'] = last_processed_index + processed_games
-        logging.info(f"Сохраняем индекс {metacritic_data['last_processed_index']} для продолжения в следующий раз.")
+        # Full-list mode: reset the index ONLY when the list end was reached.
+        # (The old code also reset it on request-limit, throwing the position
+        # away — every run re-processed the first games forever.)
+        if final_pos >= total_games:
+            metacritic_data['last_processed_index'] = 0
+            logging.info("Список обработан до конца. Сбрасываем индекс для следующего запуска.")
+        else:
+            metacritic_data['last_processed_index'] = final_pos
+            logging.info(f"Сохраняем индекс {final_pos} для продолжения в следующий раз.")
+
+        # Проверяем, завершен ли полный цикл сбора данных
+        if final_pos >= total_games:
+            logging.info("Завершен полный цикл сбора данных. Можно начинать проверку на старые/не старые игры.")
+            metacritic_data['full_cycle_complete'] = True
+        elif not metacritic_data.get('full_cycle_complete', False):
+            logging.info(f"Полный цикл сбора данных еще не завершен: обработано {final_pos}/{total_games} игр. Продолжаем сбор данных.")
+            # Не меняем флаг, если он уже установлен в True
+            if 'full_cycle_complete' not in metacritic_data:
+                metacritic_data['full_cycle_complete'] = False
 
     save_metacritic_data(metacritic_data)
 
