@@ -24,6 +24,7 @@ DELAY_MAX = float(os.environ.get("HLTB_DELAY_MAX", "9.0"))
 PAUSE_PROB = float(os.environ.get("HLTB_PAUSE_PROB", "0.15"))
 PAUSE_MIN = float(os.environ.get("HLTB_PAUSE_MIN", "12.0"))
 PAUSE_MAX = float(os.environ.get("HLTB_PAUSE_MAX", "30.0"))
+RETRY_AFTER_DAYS = float(os.environ.get("HLTB_RETRY_AFTER_DAYS", "180"))
 UA = os.environ.get(
     "HLTB_UA",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -791,6 +792,26 @@ def search_candidates(http, site_title, site_year):
     return list(cands.values()), queries_used
 
 
+def today_str():
+    """ISO date (YYYY-MM-DD) stamped on every progress record."""
+    return datetime.now().date().isoformat()
+
+
+def is_stale(date_str):
+    """True when an "ok" record must be re-verified: missing/invalid date,
+    or older than RETRY_AFTER_DAYS. RETRY_AFTER_DAYS <= 0 disables the
+    age check (records never go stale)."""
+    if RETRY_AFTER_DAYS <= 0:
+        return False
+    if not isinstance(date_str, str) or not date_str:
+        return True
+    try:
+        d = datetime.strptime(date_str, "%Y-%m-%d").date()
+    except ValueError:
+        return True
+    return (datetime.now().date() - d).days > RETRY_AFTER_DAYS
+
+
 def progress_key(game):
     return f"{game.get('title')}|{game.get('year')}"
 
@@ -892,23 +913,42 @@ def process_game(http, game, done):
             log(f"  EMPTY game/{gid} for {title!r} ({year}) — no stats on "
                 f"the page; N/A (retried next run)")
             done[progress_key(game)] = {"status": "error", "gid": gid,
-                                        "tier": tier}
+                                        "tier": tier,
+                                        "reason": "empty_page",
+                                        "date": today_str()}
             return dict(NA_HLTB)
         log(f"  OK [{tier}] {title!r} ({year}) -> game/{gid} "
             f"{entry.get('game_name')!r} dates={regional_years(entry)}")
         done[progress_key(game)] = {"status": "ok", "gid": gid, "tier": tier,
-                                    "hltb": hltb}
+                                    "hltb": hltb, "date": today_str()}
         return hltb
     blocked = http.search_blocked
+    reason = "check_failed" if blocked else "no_match"
+    prev = done.get(progress_key(game))
+    if (isinstance(prev, dict) and prev.get("status") == "ok"
+            and hltb_has_data(prev.get("hltb"))):
+        kept = prev["hltb"]
+        log(f"  KEEP {title!r} ({year}) — no verified match this run "
+            f"(reason: {reason}); keeping previous data (dated "
+            f"{prev.get('date')})")
+        done[progress_key(game)] = {"status": "ok",
+                                    "gid": prev.get("gid"),
+                                    "tier": prev.get("tier"),
+                                    "hltb": kept,
+                                    "date": prev.get("date"),
+                                    "reason": reason}
+        return dict(kept)
     note = " (search BLOCKED — retry next run)" if blocked else ""
-    log(f"  N/A  {title!r} ({year}) — no verified match "
+    log(f"  N/A  {title!r} ({year}) — no verified match, reason: {reason} "
         f"(candidates: {len(cands)}, queries: {len(queries_used)}){note}")
     if blocked:
         done[progress_key(game)] = {"status": "error", "gid": None,
-                                    "tier": None}
+                                    "tier": None, "reason": reason,
+                                    "date": today_str()}
     else:
         done[progress_key(game)] = {"status": "na", "gid": None,
-                                    "tier": None}
+                                    "tier": None, "reason": reason,
+                                    "date": today_str()}
     return dict(NA_HLTB)
 
 
@@ -950,15 +990,18 @@ def main():
         log(f"[{start_index + i + 1}/{total}] {game.get('title')!r} "
             f"({game.get('year')})")
         rec = done.get(key)
-        if (rec and rec.get("status") == "ok"
-                and not hltb_has_data(rec.get("hltb"))):
-            log("  (previous record has no data — reprocessing)")
+        if rec and rec.get("status") == "ok":
+            if not hltb_has_data(rec.get("hltb")):
+                log("  (previous record has no data — reprocessing)")
+                rec = None
+            elif is_stale(rec.get("date")):
+                log(f"  (record dated {rec.get('date')} older than "
+                    f"{RETRY_AFTER_DAYS:.0f} days — reprocessing)")
+                rec = None
+        elif rec and rec.get("status") == "na":
             rec = None
-        if rec and rec.get("status") in ("ok", "na"):
-            if rec["status"] == "ok":
-                game["hltb"] = rec["hltb"]
-            else:
-                game["hltb"] = dict(NA_HLTB)
+        if rec and rec.get("status") == "ok":
+            game["hltb"] = rec["hltb"]
             log("  (resumed from progress)")
             continue
         try:
@@ -969,7 +1012,8 @@ def main():
             break
         except Exception as e:
             log(f"  ERROR on {game.get('title')!r}: {e} — marking for retry")
-            done[key] = {"status": "error"}
+            done[key] = {"status": "error", "reason": "exception",
+                         "date": today_str()}
         save_progress(done, CHUNK_INDEX, CHUNK_SIZE)
         if (i + 1) % 25 == 0:
             rate = (i + 1) / max(time.time() - t0, 1) * 60
@@ -1232,6 +1276,81 @@ def selftest():
         check("tier D rejects empty page", empty is None)
     finally:
         globals()["fetch_game_page"] = saved_fetch
+
+    print("selftest: progress cache (TTL / reasons / keep-old-data)")
+    check("fresh record not stale", not is_stale(today_str()))
+    check("old record stale", is_stale("2020-01-01"))
+    check("missing date -> stale", is_stale(None))
+    check("garbage date -> stale", is_stale("not-a-date"))
+    check("TTL default 180", RETRY_AFTER_DAYS == 180)
+
+    def stub_http_no_match(h):
+        h._throttle = lambda: None
+        def init():
+            h.token = "tok"
+            return "tok"
+        h.init_token = init
+        h._open = lambda url, data=None, headers=None, method=None: (
+            200, json.dumps({"data": []}))
+
+    old_data = {"ms": {"t": "9h"}, "hltb_id": "42"}
+    hk = Http()
+    stub_http_no_match(hk)
+    done_k = {"Keep Game|2001": {"status": "ok", "gid": 42, "tier": "A",
+                                 "hltb": dict(old_data),
+                                 "date": "2020-01-01"}}
+    rk = process_game(hk, {"title": "Keep Game", "year": 2001}, done_k)
+    rec_k = done_k["Keep Game|2001"]
+    check("no-match keeps old data", rk == old_data
+          and rec_k["status"] == "ok" and rec_k["date"] == "2020-01-01"
+          and rec_k["reason"] == "no_match")
+    check("marks never leak into output", set(rk) == {"ms", "hltb_id"})
+    hb2 = Http()
+    hb2._throttle = lambda: None
+    hb2.search_blocked = True
+    done_h = {"Keep Game|2001": {"status": "ok", "gid": 42, "tier": "A",
+                                 "hltb": dict(old_data),
+                                 "date": "2020-01-01"}}
+    rh = process_game(hb2, {"title": "Keep Game", "year": 2001}, done_h)
+    check("blocked keeps old data", rh == old_data
+          and done_h["Keep Game|2001"]["reason"] == "check_failed")
+    hn2 = Http()
+    stub_http_no_match(hn2)
+    done_n2 = {}
+    rn2 = process_game(hn2, {"title": "Fresh Game", "year": 2002}, done_n2)
+    rec_n2 = done_n2["Fresh Game|2002"]
+    check("no old data -> na + reason", rn2 == dict(NA_HLTB)
+          and rec_n2["status"] == "na" and rec_n2["reason"] == "no_match"
+          and rec_n2["date"] == today_str())
+    hb3 = Http()
+    hb3._throttle = lambda: None
+    hb3.search_blocked = True
+    done_b3 = {}
+    rb3 = process_game(hb3, {"title": "Fresh Game", "year": 2002}, done_b3)
+    check("blocked no old data -> error + reason", rb3 == dict(NA_HLTB)
+          and done_b3["Fresh Game|2002"]["status"] == "error"
+          and done_b3["Fresh Game|2002"]["reason"] == "check_failed")
+    he = Http()
+    stub_http_no_match(he)
+    he._open = lambda url, data=None, headers=None, method=None: (
+        200, json.dumps({"data": [
+            {"game_id": 77, "game_name": "Empty Game",
+             "release_world": 2003}]}))
+    done_e = {}
+    saved_fetch2 = globals()["fetch_game_page"]
+    try:
+        globals()["fetch_game_page"] = lambda http, gid: (
+            {"game_id": 77, "game_name": "Empty Game",
+             "release_world": "2003-05-01"}, "<html>x</html>")
+        re_ = process_game(he, {"title": "Empty Game", "year": 2003},
+                           done_e)
+    finally:
+        globals()["fetch_game_page"] = saved_fetch2
+    rec_e = done_e.get("Empty Game|2003", {})
+    check("empty page -> N/A + reason empty_page",
+          re_ == dict(NA_HLTB) and rec_e.get("status") == "error"
+          and rec_e.get("reason") == "empty_page"
+          and rec_e.get("gid") == 77)
 
     print()
     if failures:
