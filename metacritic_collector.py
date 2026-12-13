@@ -28,13 +28,6 @@ logging.basicConfig(
 )
 
 def get_env_config():
-    """Reads run configuration from environment variables (GitHub Actions chunking).
-
-    Returns (chunk_index, num_chunks, budget_minutes, max_requests_per_run, top_limit).
-    chunk_index is None when chunking is not requested (local full-list run).
-    top_limit is 0 when no limit is requested (process the whole list).
-    Invalid values fall back to safe defaults with a warning.
-    """
     chunk_index = None
     num_chunks = 1
     raw_index = (os.environ.get('CHUNK_INDEX') or '').strip()
@@ -72,8 +65,6 @@ def get_env_config():
         except ValueError:
             logging.warning(f"MAX_REQUESTS_PER_RUN задан не числом ({raw_requests!r}); использую {MAX_REQUESTS_PER_RUN}")
 
-    # Design: only the top-rated slice of the games list needs Metacritic data
-    # (the long tail exists for the "add any game" feature). 0/empty = no limit.
     top_limit = 0
     raw_top = (os.environ.get('TOP_GAMES_LIMIT') or '').strip()
     if raw_top:
@@ -85,7 +76,6 @@ def get_env_config():
     return chunk_index, num_chunks, budget_minutes, max_requests, top_limit
 
 def load_metacritic_data():
-    """Загружает существующие данные Metacritic из файла."""
     if os.path.exists(METACRITIC_DATA_FILE):
         try:
             with open(METACRITIC_DATA_FILE, 'r', encoding='utf-8') as f:
@@ -101,7 +91,6 @@ def load_metacritic_data():
         return {"games": {}, "last_updated": "", "total_games": 0, "last_processed_index": 0}
 
 def save_metacritic_data(data):
-    """Сохраняет данные Metacritic в файл."""
     os.makedirs(os.path.dirname(METACRITIC_DATA_FILE), exist_ok=True)
     try:
         new_content = json.dumps(data, ensure_ascii=False, indent=2)
@@ -119,9 +108,7 @@ def save_metacritic_data(data):
         logging.error(f"Ошибка при сохранении данных Metacritic: {e}")
 
 def load_all_games():
-    """Загружает все игры из файлов games_*.json."""
     all_games = []
-    # Natural (numeric) order: games_2.json must precede games_10.json
     def file_order(path):
         m = re.search(r'games_(\d+)\.json$', path)
         return int(m.group(1)) if m else 0
@@ -146,16 +133,6 @@ def load_all_games():
     return all_games
 
 def get_metacritic_data(game_name, platform=None):
-    """
-    Получает данные о рейтинге игры с Metacritic.
-
-    Args:
-        game_name: Название игры
-        platform: Платформа (опционально)
-
-    Returns:
-        dict: Данные о рейтинге игры или None в случае ошибки
-    """
     if not isinstance(game_name, str):
         logging.error(f"Название игры должно быть строкой, получено: {type(game_name)}")
         return None
@@ -177,12 +154,10 @@ def get_metacritic_data(game_name, platform=None):
     platform_name = platform
     if platform:
         platform_map = {
-            # PC
             "PC": "PC",
             "Windows": "PC",
             "Win": "PC",
 
-            # PlayStation
             "PlayStation 5": "PlayStation 5",
             "PS5": "PlayStation 5",
             "PlayStation 4": "PlayStation 4",
@@ -195,7 +170,6 @@ def get_metacritic_data(game_name, platform=None):
             "PS1": "PlayStation",
             "PSX": "PlayStation",
 
-            # Xbox
             "Xbox Series X": "Xbox Series X",
             "Xbox Series S": "Xbox Series X",
             "XSX": "Xbox Series X",
@@ -205,7 +179,6 @@ def get_metacritic_data(game_name, platform=None):
             "X360": "Xbox 360",
             "Xbox": "Xbox",
 
-            # Nintendo
             "Nintendo Switch": "Nintendo Switch",
             "Switch": "Nintendo Switch",
             "NSW": "Nintendo Switch",
@@ -220,7 +193,6 @@ def get_metacritic_data(game_name, platform=None):
             "Nintendo 64": "Nintendo 64",
             "N64": "Nintendo 64",
 
-            # Handhelds
             "Game Boy Advance": "Game Boy Advance",
             "GBA": "Game Boy Advance",
             "PlayStation Vita": "PlayStation Vita",
@@ -228,13 +200,11 @@ def get_metacritic_data(game_name, platform=None):
             "PSV": "PlayStation Vita",
             "PSP": "PSP",
 
-            # Mobile
             "iOS": "iOS",
             "iPhone": "iOS",
             "iPad": "iOS",
             "Android": "Android",
 
-            # Other
             "Dreamcast": "Dreamcast",
             "DC": "Dreamcast",
             "Stadia": "Stadia",
@@ -273,18 +243,18 @@ def get_metacritic_data(game_name, platform=None):
     game_name = game_name.strip('-')
 
     special_cases = {
-        # Римские цифры
         "hades-2": "hades-ii",
         "red-dead-redemption-2": "red-dead-redemption-ii",
 
-        # Особые случаи с дефисами
         "marvels-spiderman": "marvels-spider-man",
         "marvels-spiderman-2": "marvels-spider-man-2",
         "your-turn-to-die": "Your Turn To Die -Death Game By Majority-",
 
-        # Особые случаи с сокращениями
         "nier-replicant-ver122474487139": "nier-replicant",
-        "dragon-quest-xi-s-echoes-of-an-elusive-age-definitive-edition": "dragon-quest-xi-s"
+        "dragon-quest-xi-s-echoes-of-an-elusive-age-definitive-edition": "dragon-quest-xi-s",
+
+        "persona-4": "shin-megami-tensei-persona-4",
+        "mario-rabbids-kingdom-battle": "mario-plus-rabbids-kingdom-battle"
     }
 
     if len(game_name.split('-')) > 4:
@@ -325,6 +295,9 @@ def get_metacritic_data(game_name, platform=None):
             if response.status_code == 200:
                 soup = BeautifulSoup(response.text, 'html.parser')
 
+                metascore = None
+                userscore = None
+
                 game_title_elem = soup.select_one('div.c-productHero_title h1, h1.c-productHero_title, div.product_title h1, h1')
 
                 if not game_title_elem:
@@ -355,7 +328,6 @@ def get_metacritic_data(game_name, platform=None):
                         logging.warning(f"Страница не содержит информацию об игре: {url}")
                         return None
 
-                metascore = None
                 html_text = str(soup)
                 metascore_patterns = [
                     r'Metascore\s+(\d{1,2}|100)\s',
@@ -426,14 +398,14 @@ def get_metacritic_data(game_name, platform=None):
                 metascore_text = None
                 metascore_patterns = [
                     r'Metascore\s+(\d+)',
-                    r'Metascore.*?(\d+)',
                     r'Metascore.*?Based on \d+ Critic Reviews.*?(\d+)',
                     r'Metascore\s+Generally Favorable.*?(\d+)',
                     r'Metascore\s+Universal Acclaim.*?(\d+)',
                     r'Metascore\s+Mixed.*?(\d+)',
                     r'Metascore\s+Generally Unfavorable.*?(\d+)',
                     r'Metascore\s+Overwhelming Dislike.*?(\d+)',
-                    r'Metascore.*?Based on.*?(\d+)'
+                    r'Metascore.*?Based on.*?(\d+)',
+                    r'Metascore.*?(\d+)'
                 ]
 
                 for pattern in metascore_patterns:
@@ -442,31 +414,30 @@ def get_metacritic_data(game_name, platform=None):
                         metascore_text = match.group(1)
                         break
 
-                if metascore_text:
+                if metascore is None and metascore_text:
                     try:
                         if '.' in metascore_text:
                             metascore = int(float(metascore_text) * 10)
                         else:
                             metascore = int(metascore_text)
+                        if not (0 <= metascore <= 100):
+                            logging.debug(f"Ре-экстракция: отброшен некорректный кандидат Metascore: {metascore_text}")
+                            metascore = None
                     except ValueError:
                         pass
 
                 if metascore is None:
                     metascore_selectors = [
-                        # Дизайн 2025
                         'div[class*="metascore"]',
                         'span[class*="metascore"]',
                         'div.c-productHero_metascore',
                         'span.c-productHero_metascore',
-                        # Специфичные селекторы для дизайна 2025
                         'div.c-productHero_metascoreContainer',
                         'span.c-productHero_metascoreContainer',
                         'div.c-productHero_metascoreNumber',
                         'span.c-productHero_metascoreNumber',
-                        # Новый дизайн
                         'div.c-productScoreInfo span.c-metascore, div.c-productScoreInfo div.c-metascore',
                         'span.c-metascore, div.c-metascore',
-                        # Старый дизайн
                         'div.metascore_w.game span',
                         'div.metascore_w span',
                         'div.metascore_w.xlarge span',
@@ -494,7 +465,6 @@ def get_metacritic_data(game_name, platform=None):
                         if metascore is not None:
                             break
 
-                userscore = None
                 userscore_patterns = [
                     r'User Score\s+(\d+\.\d+)',
                     r'User Score.*?(\d+\.\d+)',
@@ -507,32 +477,32 @@ def get_metacritic_data(game_name, platform=None):
                     r'User Score.*?Based on.*?(\d+\.\d+)'
                 ]
 
-                for pattern in userscore_patterns:
-                    match = re.search(pattern, soup.text)
-                    if match:
-                        userscore_text = match.group(1)
-                        try:
-                            userscore = float(userscore_text)
-                            break
-                        except ValueError:
-                            pass
+                if userscore is None:
+                    for pattern in userscore_patterns:
+                        match = re.search(pattern, soup.text)
+                        if match:
+                            userscore_text = match.group(1)
+                            try:
+                                candidate = float(userscore_text)
+                            except ValueError:
+                                continue
+                            if 0.0 <= candidate <= 10.0:
+                                userscore = candidate
+                                break
+                            logging.debug(f"Ре-экстракция: отброшен некорректный кандидат User Score: {userscore_text}")
 
                 if userscore is None:
                     userscore_selectors = [
-                        # Дизайн 2025
                         'div[class*="userscore"]',
                         'span[class*="userscore"]',
                         'div.c-productHero_userscore',
                         'span.c-productHero_userscore',
-                        # Специфичные селекторы для дизайна 2025
                         'div.c-productHero_userscoreContainer',
                         'span.c-productHero_userscoreContainer',
                         'div.c-productHero_userscoreNumber',
                         'span.c-productHero_userscoreNumber',
-                        # Новый дизайн
                         'div.c-productScoreInfo span.c-userscore, div.c-productScoreInfo div.c-userscore',
                         'span.c-userscore, div.c-userscore',
-                        # Старый дизайн
                         'div.metascore_w.user.large.game',
                         'div.metascore_w.user',
                         'div.userscore_wrap div.metascore_w'
@@ -795,15 +765,12 @@ def get_metacritic_data(game_name, platform=None):
 
                     if not release_date:
                         release_date_selectors = [
-                            # Дизайн 2025
                             'div[class*="releaseDate"]',
                             'span[class*="releaseDate"]',
                             'div.c-gameDetails_releaseDate',
                             'span.c-gameDetails_releaseDate',
-                            # Новый дизайн
                             'div.c-gameDetails_ReleaseDate, div.c-gameDetails_releaseDate',
                             'span.c-gameDetails_ReleaseDate, span.c-gameDetails_releaseDate',
-                            # Старый дизайн
                             'li.summary_detail.release_data div.data',
                             'div.release_data'
                         ]
@@ -898,7 +865,6 @@ def get_metacritic_data(game_name, platform=None):
             first_word = re.sub(r'[^a-z0-9\-]', '', first_word)
             variants.append((first_word, "только первое слово"))
 
-        # Определяем индикаторы DLC вне условия
         dlc_indicators = ["dlc", "expansion", "addon", "add-on", "shadow of", "part ii", "part 2"]
         if any(indicator in original.lower() for indicator in dlc_indicators):
             base_name = re.split(r'[:\-]', original)[0].strip()
@@ -956,10 +922,8 @@ def get_metacritic_data(game_name, platform=None):
     return None
 
 def update_metacritic_data(reset_index=False):
-    """Обновляет данные Metacritic для игр."""
     metacritic_data = load_metacritic_data()
 
-    # Если указан флаг reset_index, сбрасываем индекс
     if reset_index:
         metacritic_data['last_processed_index'] = 0
         metacritic_data['chunk_progress'] = {}
@@ -1005,11 +969,9 @@ def update_metacritic_data(reset_index=False):
     all_games = load_all_games()
     total_games = len(all_games)
 
-    # --- Run mode: chunked (GitHub Actions) or full list (local run) ---
     chunk_index, num_chunks, budget_minutes, max_requests_per_run, top_limit = get_env_config()
 
     if top_limit > 0 and total_games > top_limit:
-        # The list is sorted by rating: limiting by position keeps the best games.
         logging.info(f"Ограничение TOP_GAMES_LIMIT={top_limit}: работаем только с топ-{top_limit} игр (в списке {total_games})")
         all_games = all_games[:top_limit]
         total_games = top_limit
@@ -1024,14 +986,12 @@ def update_metacritic_data(reset_index=False):
     run_start = time.monotonic()
 
     if chunk_index is not None:
-        chunk_size = -(-total_games // num_chunks)  # ceil division
+        chunk_size = -(-total_games // num_chunks)
         slice_start = chunk_index * chunk_size
         slice_end = min(slice_start + chunk_size, total_games)
         progress = metacritic_data.setdefault('chunk_progress', {})
         progress_key = str(chunk_index)
         if metacritic_data.get('full_cycle_complete'):
-            # New pass: the cursor restarts at the slice start; the freshness
-            # skip logic below makes the re-scan cheap (no network for fresh data).
             range_start = slice_start
             logging.info(f"Полный цикл уже собран — начинаем новый проход чанка {chunk_index}: игры {range_start}..{slice_end - 1} (всего игр: {total_games})")
         else:
@@ -1057,12 +1017,8 @@ def update_metacritic_data(reset_index=False):
     if budget_active:
         logging.info(f"Временной бюджет запуска: {budget_minutes:g} мин (при остановке позиция сохраняется)")
 
-    # all_games.sort(key=lambda g: g.get('id', 0))
-    # Обрабатываем игры в том порядке, в котором они находятся в файлах
 
     for game_index, game in enumerate(all_games[range_start:slice_end], start=range_start):
-        # Time-budget guard: stop before processing game i; the resume
-        # position is saved on exit, so the next run continues from here.
         if budget_active and (time.monotonic() - run_start) >= budget_minutes * 60:
             logging.warning(f"Временной бюджет ({budget_minutes:g} мин) исчерпан. Останавливаюсь; позиция сохранится для следующего запуска.")
             break
@@ -1076,10 +1032,8 @@ def update_metacritic_data(reset_index=False):
             error_games += 1
             continue
 
-        # Определяем, завершен ли полный цикл сбора данных
         is_first_run = not metacritic_data.get('full_cycle_complete', False)
 
-        # Если это первый запуск, пропускаем проверку на старые/не старые игры
         if is_first_run and processed_games == 0 and game_id in metacritic_data['games']:
             logging.info(f"Полный цикл сбора данных еще не завершен. Пропускаем проверку на старые/не старые игры.")
 
@@ -1409,10 +1363,6 @@ def update_metacritic_data(reset_index=False):
         if processed_games % 10 == 0:
             metacritic_data['last_updated'] = datetime.now().isoformat()
             metacritic_data['total_games'] = len(metacritic_data['games'])
-            # Save the position of the NEXT game to process (game_index + 1), so a
-            # resume never re-processes the game that was just saved.
-            # game_index, NOT `i`: the platform-priority block rebinds `i`,
-            # which silently corrupted the saved position (pre-existing bug).
             if progress is not None:
                 progress[progress_key] = game_index + 1
             else:
@@ -1467,11 +1417,8 @@ def update_metacritic_data(reset_index=False):
     final_pos = range_start + processed_games
 
     if progress is not None:
-        # Chunked mode: save this chunk's cursor. Stopping on budget/limit must
-        # NOT reset it — the next run continues from the saved position.
         progress[progress_key] = final_pos
         logging.info(f"Итог чанка {chunk_index}: обработано {processed_games}, пропущено {skipped_games}, обновлено {updated_games}, ошибок {error_games}, запросов {requests_count}; позиция {final_pos}.")
-        # Full cycle = every chunk cursor reached the end of its slice.
         all_done = True
         chunk_size_now = -(-total_games // num_chunks) if total_games > 0 else 0
         for c in range(num_chunks):
@@ -1486,9 +1433,6 @@ def update_metacritic_data(reset_index=False):
         else:
             logging.info("Полный цикл сбора данных еще не завершён (не все чанки дошли до конца своих диапазонов).")
     else:
-        # Full-list mode: reset the index ONLY when the list end was reached.
-        # (The old code also reset it on request-limit, throwing the position
-        # away — every run re-processed the first games forever.)
         if final_pos >= total_games:
             metacritic_data['last_processed_index'] = 0
             logging.info("Список обработан до конца. Сбрасываем индекс для следующего запуска.")
@@ -1496,13 +1440,11 @@ def update_metacritic_data(reset_index=False):
             metacritic_data['last_processed_index'] = final_pos
             logging.info(f"Сохраняем индекс {final_pos} для продолжения в следующий раз.")
 
-        # Проверяем, завершен ли полный цикл сбора данных
         if final_pos >= total_games:
             logging.info("Завершен полный цикл сбора данных. Можно начинать проверку на старые/не старые игры.")
             metacritic_data['full_cycle_complete'] = True
         elif not metacritic_data.get('full_cycle_complete', False):
             logging.info(f"Полный цикл сбора данных еще не завершен: обработано {final_pos}/{total_games} игр. Продолжаем сбор данных.")
-            # Не меняем флаг, если он уже установлен в True
             if 'full_cycle_complete' not in metacritic_data:
                 metacritic_data['full_cycle_complete'] = False
 
@@ -1557,10 +1499,7 @@ def update_metacritic_data(reset_index=False):
     logging.info(f"  - Игр, которые больше не требуют обновлений: {games_no_more_updates}")
 
 def main():
-    """Основная функция скрипта."""
-    # Проверяем аргументы командной строки
     if len(sys.argv) > 1 and sys.argv[1] == "--reset":
-        # Удаляем файл с данными Metacritic, если он существует
         if os.path.exists(METACRITIC_DATA_FILE):
             try:
                 os.remove(METACRITIC_DATA_FILE)
@@ -1573,7 +1512,6 @@ def main():
 
     logging.info("Начинаем сбор данных с Metacritic...")
     try:
-        # Если был указан флаг --reset, передаем его в функцию update_metacritic_data
         reset_index = len(sys.argv) > 1 and sys.argv[1] == "--reset"
         update_metacritic_data(reset_index=reset_index)
         logging.info("Сбор данных с Metacritic завершен успешно.")
