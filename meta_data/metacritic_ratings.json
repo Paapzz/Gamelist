@@ -48984,7 +48984,9 @@
       "userscore": 8.6,
       "url": "https://www.metacritic.com/game/mega-man-x3/",
       "timestamp": "2026-12-15T01:34:32.041036",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-15T01:34:32.041036",
+      "no_more_updates": true
     },
     "112191": {
       "name": "Epic Seven",
@@ -53993,7 +53995,7 @@
       "platform": "PC"
     }
   },
-  "last_updated": "2026-12-15T02:25:27.283875",
+  "last_updated": "2026-12-21T14:53:34.289951",
   "total_games": 5632,
   "last_processed_index": 0,
   "chunk_progress": {
