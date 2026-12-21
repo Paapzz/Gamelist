@@ -48960,7 +48960,9 @@
       "userscore": 7.4,
       "url": "https://www.metacritic.com/game/voices-of-the-void/",
       "timestamp": "2026-12-15T01:29:10.995012",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-15T01:29:10.995012",
+      "no_more_updates": true
     },
     "8975": {
       "name": "Football Manager 2014",
@@ -49066,7 +49068,9 @@
       "userscore": 7.9,
       "url": "https://www.metacritic.com/game/mega-man-zx-advent/",
       "timestamp": "2026-12-15T01:35:13.282355",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-15T01:35:13.282355",
+      "no_more_updates": true
     },
     "119801": {
       "name": "Figment 2: Creed Valley",
@@ -49293,7 +49297,9 @@
       "userscore": 7.9,
       "url": "https://www.metacritic.com/game/xcom-enemy-within/",
       "timestamp": "2026-12-15T01:37:18.574448",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-15T01:37:18.574448",
+      "no_more_updates": true
     },
     "250622": {
       "name": "Cat Quest III",
@@ -49858,7 +49864,9 @@
       "userscore": 9.1,
       "url": "https://www.metacritic.com/game/rain-world-downpour/",
       "timestamp": "2026-12-15T01:46:45.676671",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-15T01:46:45.676671",
+      "no_more_updates": true
     },
     "3783": {
       "name": "Aggressive Inline",
@@ -53288,7 +53296,9 @@
       "userscore": 8.7,
       "url": "https://www.metacritic.com/game/crusader-no-regret/",
       "timestamp": "2026-12-15T02:18:06.551616",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-15T02:18:06.551616",
+      "no_more_updates": true
     },
     "1434": {
       "name": "Fire Emblem Gaiden",
@@ -53297,7 +53307,9 @@
       "url": "https://www.metacritic.com/game/fire-emblem/",
       "timestamp": "2026-12-15T02:18:16.070696",
       "platform": "PC",
-      "note": "Найдено по варианту: первые 2 слова"
+      "note": "Найдено по варианту: первые 2 слова",
+      "first_updated": "2026-12-15T02:18:16.070696",
+      "no_more_updates": true
     },
     "1340": {
       "name": "Dustforce DX",
@@ -53995,7 +54007,7 @@
       "platform": "PC"
     }
   },
-  "last_updated": "2026-12-21T14:53:34.289951",
+  "last_updated": "2026-12-21T15:00:32.993444",
   "total_games": 5632,
   "last_processed_index": 0,
   "chunk_progress": {
