@@ -55031,7 +55031,9 @@
       "userscore": 8.7,
       "url": "https://www.metacritic.com/game/sin-and-punishment/",
       "timestamp": "2026-12-21T15:10:12.447583",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:10:12.447583",
+      "no_more_updates": true
     },
     "243611": {
       "name": "Mir Korabley",
@@ -55281,7 +55283,9 @@
       "userscore": 8.2,
       "url": "https://www.metacritic.com/game/spider-man-2-enter-electro/",
       "timestamp": "2026-12-21T15:12:57.897719",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:12:57.897719",
+      "no_more_updates": true
     },
     "7425": {
       "name": "The Witness",
@@ -55396,7 +55400,9 @@
       "userscore": 8.8,
       "url": "https://www.metacritic.com/game/assassins-creed-ii/",
       "timestamp": "2026-12-21T15:14:15.031494",
-      "platform": "PlayStation 4"
+      "platform": "PlayStation 4",
+      "first_updated": "2026-12-21T15:14:15.031494",
+      "no_more_updates": true
     },
     "5638": {
       "name": "Costume Quest 2",
@@ -56015,7 +56021,7 @@
       "platform": "PC"
     }
   },
-  "last_updated": "2026-12-28T16:13:06.990317",
+  "last_updated": "2026-12-28T16:18:05.575040",
   "total_games": 5758,
   "last_processed_index": 0,
   "chunk_progress": {
