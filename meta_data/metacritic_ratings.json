@@ -54998,7 +54998,9 @@
       "userscore": 8.9,
       "url": "https://www.metacritic.com/game/hollow-knight-silksong-sea-of-sorrow/",
       "timestamp": "2026-12-21T15:09:48.731118",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:09:48.731118",
+      "no_more_updates": true
     },
     "136790": {
       "name": "Multi-Users in Middle-earth",
@@ -55050,7 +55052,9 @@
       "userscore": 7.4,
       "url": "https://www.metacritic.com/game/pineapple-on-pizza/",
       "timestamp": "2026-12-21T15:10:21.963139",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:10:21.963139",
+      "no_more_updates": true
     },
     "1980": {
       "name": "Q*bert",
@@ -55098,7 +55102,9 @@
       "userscore": 8.3,
       "url": "https://www.metacritic.com/game/the-king-of-fighters-2002/",
       "timestamp": "2026-12-21T15:10:53.338120",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:10:53.338120",
+      "no_more_updates": true
     },
     "78152": {
       "name": "Afterparty",
@@ -55178,7 +55184,9 @@
       "userscore": 8.1,
       "url": "https://www.metacritic.com/game/odin-sphere/",
       "timestamp": "2026-12-21T15:11:46.095064",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:11:46.095064",
+      "no_more_updates": true
     },
     "10237": {
       "name": "Champions: Return to Arms",
@@ -55242,7 +55250,9 @@
       "userscore": 7.2,
       "url": "https://www.metacritic.com/game/euro-truck-simulator/",
       "timestamp": "2026-12-21T15:12:30.591649",
-      "platform": null
+      "platform": null,
+      "first_updated": "2026-12-21T15:12:30.591649",
+      "no_more_updates": true
     },
     "119247": {
       "name": "Gylt",
@@ -55267,7 +55277,9 @@
       "url": "https://www.metacritic.com/game/final-fantasy-xii/",
       "timestamp": "2026-12-21T15:12:48.956081",
       "platform": "PC",
-      "note": "Найдено по варианту: без части после двоеточия"
+      "note": "Найдено по варианту: без части после двоеточия",
+      "first_updated": "2026-12-21T15:12:48.956081",
+      "no_more_updates": true
     },
     "138980": {
       "name": "Sniper Ghost Warrior Contracts 2",
@@ -55310,7 +55322,9 @@
       "userscore": 6.8,
       "url": "https://www.metacritic.com/game/late-shift/",
       "timestamp": "2026-12-21T15:13:22.939562",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:13:22.939562",
+      "no_more_updates": true
     },
     "28386": {
       "name": "The Legend of the Mystical Ninja",
@@ -55327,7 +55341,9 @@
       "userscore": 8.3,
       "url": "https://www.metacritic.com/game/haiku-the-robot/",
       "timestamp": "2026-12-21T15:13:38.441454",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:13:38.441454",
+      "no_more_updates": true
     },
     "9637": {
       "name": "Orcs Must Die! Unchained",
@@ -55418,7 +55434,9 @@
       "userscore": 7.4,
       "url": "https://www.metacritic.com/game/wwf-smackdown/",
       "timestamp": "2026-12-21T15:14:24.036262",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:14:24.036262",
+      "no_more_updates": true
     },
     "15426": {
       "name": "The King of Fighters '94",
@@ -55548,7 +55566,9 @@
       "userscore": 7.8,
       "url": "https://www.metacritic.com/game/live-for-speed/",
       "timestamp": "2026-12-21T15:15:49.615396",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:15:49.615396",
+      "no_more_updates": true
     },
     "18869": {
       "name": "Mages of Mystralia",
@@ -55573,7 +55593,9 @@
       "userscore": 8.4,
       "url": "https://www.metacritic.com/game/murder-house/",
       "timestamp": "2026-12-21T15:16:15.728351",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:16:15.728351",
+      "no_more_updates": true
     },
     "196030": {
       "name": "Shotgun King: the Final Checkmate",
@@ -55621,7 +55643,9 @@
       "userscore": 8.5,
       "url": "https://www.metacritic.com/game/minecraft-xbox-one-edition/",
       "timestamp": "2026-12-21T15:16:41.570928",
-      "platform": "Xbox One"
+      "platform": "Xbox One",
+      "first_updated": "2026-12-21T15:16:41.570928",
+      "no_more_updates": true
     },
     "119387": {
       "name": "No More Heroes III",
@@ -55695,7 +55719,9 @@
       "userscore": 7.8,
       "url": "https://www.metacritic.com/game/cube-escape-paradox/",
       "timestamp": "2026-12-21T15:17:44.752566",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:17:44.752566",
+      "no_more_updates": true
     },
     "22778": {
       "name": "Outward",
@@ -55751,7 +55777,9 @@
       "userscore": 7.8,
       "url": "https://www.metacritic.com/game/killer-is-dead/",
       "timestamp": "2026-12-21T15:18:35.031168",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:18:35.031168",
+      "no_more_updates": true
     },
     "75129": {
       "name": "Cube Escape: Birthday",
@@ -55759,7 +55787,9 @@
       "userscore": 7.8,
       "url": "https://www.metacritic.com/game/cube-escape-birthday/",
       "timestamp": "2026-12-21T15:18:39.588403",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:18:39.588403",
+      "no_more_updates": true
     },
     "24423": {
       "name": "Pokémon Trading Card Game Online",
@@ -55831,7 +55861,9 @@
       "userscore": 8.8,
       "url": "https://www.metacritic.com/game/kohan-ii-kings-of-war/",
       "timestamp": "2026-12-21T15:19:43.253140",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:19:43.253140",
+      "no_more_updates": true
     },
     "3664": {
       "name": "Kid Icarus: Of Myths and Monsters",
@@ -55905,7 +55937,9 @@
       "userscore": 7.7,
       "url": "https://www.metacritic.com/game/zombi/",
       "timestamp": "2026-12-21T15:20:34.471755",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:20:34.471755",
+      "no_more_updates": true
     },
     "5210": {
       "name": "Tales of Symphonia: Dawn of the New World",
@@ -55922,7 +55956,9 @@
       "url": "https://www.metacritic.com/game/assassins-creed-iii/",
       "timestamp": "2026-12-21T15:20:43.275482",
       "platform": "PC",
-      "note": "Найдено по варианту: без части после двоеточия"
+      "note": "Найдено по варианту: без части после двоеточия",
+      "first_updated": "2026-12-21T15:20:43.275482",
+      "no_more_updates": true
     },
     "7891": {
       "name": "Hammerwatch",
@@ -55938,7 +55974,9 @@
       "userscore": 8.2,
       "url": "https://www.metacritic.com/game/space-harrier/",
       "timestamp": "2026-12-21T15:20:49.782045",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:20:49.782045",
+      "no_more_updates": true
     },
     "75126": {
       "name": "Cube Escape: Harvey's Box",
@@ -55962,7 +56000,9 @@
       "userscore": 8.1,
       "url": "https://www.metacritic.com/game/phantasy-star-online-2/",
       "timestamp": "2026-12-21T15:21:09.003535",
-      "platform": "PC"
+      "platform": "PC",
+      "first_updated": "2026-12-21T15:21:09.003535",
+      "no_more_updates": true
     },
     "3038": {
       "name": "Battlefield 3: Aftermath",
@@ -56021,7 +56061,7 @@
       "platform": "PC"
     }
   },
-  "last_updated": "2026-12-28T16:18:05.575040",
+  "last_updated": "2026-12-28T16:22:49.872505",
   "total_games": 5758,
   "last_processed_index": 0,
   "chunk_progress": {
